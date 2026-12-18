@@ -1,12 +1,32 @@
 # SkillStencil
 
-![SkillStencil: one source for Codex and Claude Code](assets/skillstencil.svg)
+**English** · [한국어](README.ko.md) · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Français](README.fr.md)
 
-[한국어 안내](README.ko.md) · [Try it](#try-it-in-90-seconds) · [Use it in your repo](#use-it-in-your-repo) · [License](LICENSE)
+![SkillStencil: AGENTS.md and CLAUDE.md from a single source](assets/skillstencil.svg)
 
-Your team changes its pull-request checklist. The Codex copy says “run the integration tests”; the Claude Code copy still says “run the unit tests.” Which one will the next contributor follow?
+[![Rust 1.85+](assets/rust.svg)](Cargo.toml) [![MIT](assets/mit.svg)](LICENSE)
 
-SkillStencil keeps **project instructions and named skills** in one reviewed folder. It renders plain Markdown where each agent looks for it, shows the proposed changes before writing, and gives CI a read-only way to catch drift. The CLI is written in Rust, uses only the standard library, and needs neither agent installed.
+Edit one set of project rules and skills. Preview the Markdown that Codex and Claude Code will read before you write it.
+
+If a PR checklist changes, update it in `.skillstencil/` instead of editing each agent’s copy. Run `sync` locally to inspect the diff, or `doctor` in CI to flag stale files. Neither agent needs to be installed.
+
+## Start in three steps
+
+You'll need Rust 1.85 or later with Cargo. Install from GitHub:
+
+```sh
+cargo install --git https://github.com/torisKR/skillstencil --locked
+```
+
+Open a terminal **in your own project's folder**. If you already have agent rule or skill files, start from a clean Git branch so you can review any changes.
+
+1. Run `skillstencil init --apply` to create editable starter files. Edit `.skillstencil/rules.md` to add one rule you want both agents to follow.
+2. Run `skillstencil sync` to preview the changes. It does not write files.
+3. Run `skillstencil sync --apply` to write the changes after you review them.
+
+Existing handwritten instructions are preserved; SkillStencil adds a marked section rather than replacing the file. If it finds an edited managed section or an unmanaged skill at the same path, it reports a conflict instead of overwriting it.
+
+[Try it in a temporary folder](#try-it-in-90-seconds) · [Fork a release checklist](examples/mobile-release/.skillstencil) · [Existing files](#what-happens-to-existing-files)
 
 ## Try it in 90 seconds
 
@@ -28,10 +48,19 @@ Now add one real requirement and **do not apply it yet**:
 ```sh
 printf '\n- List the migrations tested in your PR.\n' >> "$DEMO/.skillstencil/rules.md"
 "$CLI" sync --root "$DEMO"            # see the added line in both rule files
-"$CLI" doctor --root "$DEMO"          # exit 1: generated files need updating
 ```
 
-The final check ends with `Drift: 2 file(s). Run sync to preview.` The two files are `AGENTS.md` and `CLAUDE.md`; the skill itself hasn't changed.
+Now check for drift. The rule files need updating; the skill and its inventory are still current. This check returns exit code `1` without changing any files:
+
+```console
+$ "$CLI" doctor --root "$DEMO"
+update   AGENTS.md
+update   CLAUDE.md
+current  .agents/skills/review-patch/SKILL.md
+current  .claude/skills/review-patch/SKILL.md
+current  .skillstencil/generated.tsv
+Drift: 2 file(s). Run sync to preview.
+```
 
 You can inspect the result without an account, API key, or model call. The temporary directory remains available at `$DEMO`.
 

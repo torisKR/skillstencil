@@ -1,12 +1,32 @@
 # SkillStencil
 
-![한 원본에서 Codex와 Claude Code용 파일을 만드는 SkillStencil](assets/skillstencil.svg)
+[English](README.md) · **한국어** · [日本語](README.ja.md) · [简体中文](README.zh-CN.md) · [Français](README.fr.md)
 
-[English README](README.md) · [라이선스](LICENSE)
+![한 원본에서 AGENTS.md와 CLAUDE.md를 만드는 SkillStencil](assets/skillstencil.svg)
 
-팀의 PR 점검표를 바꿨는데 Codex는 여전히 예전 기준으로 리뷰하나요? **SkillStencil은 프로젝트 규칙과 스킬 원본을 한 곳에서 관리**하고, Codex와 Claude Code가 각각 읽는 위치에 Markdown을 생성합니다. 쓰기 전에 변경 내용을 볼 수 있고, CI에서는 파일을 바꾸지 않고 원본과 결과가 일치하는지 검사할 수 있습니다.
+[![Rust 1.85+](assets/rust.svg)](Cargo.toml) [![MIT](assets/mit.svg)](LICENSE)
 
-Rust 표준 라이브러리만 사용합니다. 결과물은 일반 Markdown이라 동료는 이 CLI를 설치하지 않아도 됩니다.
+프로젝트 규칙과 스킬은 한 곳에서 편집하세요. 저장소에 쓰기 전에 Codex와 Claude Code가 읽을 Markdown이 어떻게 달라지는지 확인할 수 있습니다.
+
+PR 점검표가 바뀌면 두 에이전트의 파일을 따로 고치는 대신 `.skillstencil/`의 원본만 수정하세요. 로컬에서는 `sync`로 변경 내용을, CI에서는 `doctor`로 갱신이 필요한 파일을 확인합니다. 두 에이전트를 설치할 필요는 없습니다.
+
+## 내 프로젝트에서 3단계로 시작하기
+
+Rust 1.85 이상과 Cargo가 필요합니다. 아래 명령으로 GitHub에서 설치하세요.
+
+```sh
+cargo install --git https://github.com/torisKR/skillstencil --locked
+```
+
+터미널에서 **내 프로젝트 폴더**를 여세요. 이미 에이전트 규칙이나 스킬 파일이 있다면 변경을 확인하기 쉽도록 깨끗한 Git 브랜치에서 시작하세요.
+
+1. `skillstencil init --apply`로 편집할 예제 파일을 만드세요. `.skillstencil/rules.md`에 두 에이전트가 함께 지킬 규칙을 한 줄 적어 보세요.
+2. `skillstencil sync`로 변경 내용을 미리 보세요. 파일은 쓰지 않습니다.
+3. 검토한 뒤 `skillstencil sync --apply`로 변경 내용을 반영하세요.
+
+손으로 작성한 기존 규칙은 그대로 두고 표시된 구간만 덧붙입니다. 이전에 생성한 구간을 직접 편집했거나 같은 경로에 별도로 관리하는 스킬이 있으면 덮어쓰지 않고 충돌로 알려 줍니다.
+
+[임시 폴더에서 체험하기](#90초-체험) · [포크할 출시 점검표](examples/mobile-release/.skillstencil) · [기존 파일 처리](#이미-파일이-있는-프로젝트라면)
 
 ## 90초 체험
 
@@ -28,10 +48,19 @@ DEMO="$(mktemp -d)"
 ```sh
 printf '\n- PR에 검증한 마이그레이션을 적는다.\n' >> "$DEMO/.skillstencil/rules.md"
 "$CLI" sync --root "$DEMO"           # 두 규칙 파일에 추가될 줄 확인
-"$CLI" doctor --root "$DEMO"         # 종료 코드 1: 원본과 결과가 다름
 ```
 
-마지막 검사의 예상 출력은 `Drift: 2 file(s). Run sync to preview.`입니다. 규칙만 수정했으므로 갱신 대상은 `AGENTS.md`와 `CLAUDE.md` 두 파일입니다.
+이제 원본과 생성본을 비교해 보세요. 규칙 파일 두 개만 갱신 대상이고, 스킬과 스킬 목록은 그대로입니다. 아래 검사는 파일을 쓰지 않고 종료 코드 `1`을 반환합니다.
+
+```console
+$ "$CLI" doctor --root "$DEMO"
+update   AGENTS.md
+update   CLAUDE.md
+current  .agents/skills/review-patch/SKILL.md
+current  .claude/skills/review-patch/SKILL.md
+current  .skillstencil/generated.tsv
+Drift: 2 file(s). Run sync to preview.
+```
 
 계속 사용하려면 소스 저장소에서 다음을 실행합니다. crates.io가 아니라 방금 확인한 로컬 소스에서 설치합니다. 설치 후 명령이 보이지 않으면 Cargo의 bin 디렉터리를 PATH에 추가하거나 위에서 빌드한 바이너리를 사용하세요.
 
