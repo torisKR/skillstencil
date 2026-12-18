@@ -1,0 +1,238 @@
+name: Build SkillStencil v0.3.0 distribution candidates
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'torisKR/skillstencil'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+    env:
+      SOURCE_COMMIT: bd09af69aad72bea39ba7b91760435000bb0119d
+      PACKAGE_VERSION: '0.3.0'
+      BUILD_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: bd09af69aad72bea39ba7b91760435000bb0119d
+          persist-credentials: false
+      - name: Verify source and test the native release target
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          rustup toolchain install 1.85.0 --profile minimal --no-self-update
+          test "$(rustc +1.85.0 -vV | tr -d '\r' | sed -n 's/^host: //p')" = "$BUILD_TARGET"
+          if [[ "$BUILD_TARGET" == x86_64-pc-windows-msvc ]]; then
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo +1.85.0 test --offline --locked --target "$BUILD_TARGET"
+          cargo +1.85.0 build --release --offline --locked --target "$BUILD_TARGET"
+      - name: Package, unpack and run the native executable
+        shell: python
+        run: |
+          import hashlib
+          import os
+          import stat
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+          
+          version = os.environ["PACKAGE_VERSION"]
+          target = os.environ["BUILD_TARGET"]
+          commit = os.environ["SOURCE_COMMIT"]
+          win = target.endswith("-windows-msvc")
+          name = "skillstencil.exe" if win else "skillstencil"
+          binary = Path("target", target, "release", name)
+          assert binary.is_file(), binary
+          
+          out = Path("package")
+          out.mkdir()
+          stem = f"skillstencil-v{version}-{target}"
+          artifact = out / (stem + (".zip" if win else ".tar.gz"))
+          if win:
+              with ZipFile(artifact, "w", ZIP_DEFLATED) as package:
+                  package.write(binary, name)
+                  package.write("LICENSE", "LICENSE")
+          else:
+              with tarfile.open(artifact, "w:gz") as package:
+                  package.add(binary, arcname=name)
+                  package.add("LICENSE", arcname="LICENSE")
+          
+          # Smoke the unpacked release executable, not the working tree's binary.
+          with tempfile.TemporaryDirectory() as tmp:
+              home = Path(tmp).resolve()
+              extract = home / "extracted"
+              extract.mkdir()
+              if win:
+                  with ZipFile(artifact) as package:
+                      assert package.namelist() == [name, "LICENSE"]
+                      assert package.testzip() is None
+                      for member in [name, "LICENSE"]:
+                          (extract / member).write_bytes(package.read(member))
+              else:
+                  with tarfile.open(artifact) as package:
+                      assert package.getnames() == [name, "LICENSE"]
+                      for member in [name, "LICENSE"]:
+                          entry = package.getmember(member)
+                          assert entry.isfile()
+                          (extract / member).write_bytes(package.extractfile(entry).read())
+                          (extract / member).chmod(entry.mode & 0o777)
+                      assert (extract / name).stat().st_mode & stat.S_IXUSR
+              project = home / "project"
+              project.mkdir()
+              manual = b"# Existing handwritten project rule\n"
+              (project / "AGENTS.md").write_bytes(manual)
+              (project / "CLAUDE.md").write_bytes(manual)
+          
+              def run_cli(*args, expected=0):
+                  result = subprocess.run(
+                      [str(extract / name), *args], cwd=project,
+                      capture_output=True, text=True, check=False, timeout=20
+                  )
+                  assert result.returncode == expected, (args, result.stdout, result.stderr)
+                  return result.stdout
+          
+              assert run_cli("--version").strip() == f"skillstencil {version}"
+              assert "Usage: skillstencil" in run_cli()
+              assert not (project / ".skillstencil").exists()
+              assert "nothing written" in run_cli("connect")
+              assert not (project / ".agents").exists() and not (project / ".claude").exists()
+              run_cli("connect", "--apply")
+              policy = project / ".agents/skills/skillstencil-setup/agents/openai.yaml"
+              claude = project / ".claude/skills/skillstencil-setup/SKILL.md"
+              assert "allow_implicit_invocation: false" in policy.read_text("utf-8")
+              assert "disable-model-invocation: true" in claude.read_text("utf-8")
+              for existing in ["AGENTS.md", "CLAUDE.md"]:
+                  assert (project / existing).read_bytes() == manual
+              old = project / ".claude/commands/skillstencil-setup.md"
+              old.parent.mkdir()
+              old.write_bytes(manual)
+              run_cli("connect", "--apply", expected=2)
+              assert old.read_bytes() == manual
+          
+              # Unix runner: run the beginner path through a real terminal, including the No default.
+              if sys.platform != "win32":
+                  import errno
+                  import pty
+                  import select
+                  import time
+              
+                  for answer in [b"\n", b"y\n"]:
+                      project = home / ("wizard-accept" if answer == b"y\n" else "wizard-refuse")
+                      project.mkdir()
+                      master, slave = pty.openpty()
+                      child = subprocess.Popen(
+                          [str(extract / name)], cwd=project, stdin=slave, stdout=slave, stderr=slave
+                      )
+                      os.close(slave)
+                      transcript = b""
+                      def receive(needle):
+                          global transcript
+                          deadline = time.monotonic() + 12
+                          while needle not in transcript and time.monotonic() < deadline:
+                              if not select.select([master], [], [], max(0, deadline-time.monotonic()))[0]:
+                                  break
+                              try:
+                                  transcript += os.read(master, 65536)
+                              except OSError as error:
+                                  if error.errno != errno.EIO:
+                                      raise
+                                  break
+                          assert needle in transcript, transcript
+                      try:
+                          receive(b"Rule (one line")
+                          os.write(master, b"List the tests you ran.\n")
+                          receive(b"[y/N]")
+                          assert b"Nothing written." in transcript
+                          assert not (project / ".skillstencil").exists()
+                          os.write(master, answer)
+                          assert child.wait(timeout=12) == 0, transcript
+                      finally:
+                          if child.poll() is None:
+                              child.kill()
+                              child.wait()
+                          os.close(master)
+                      if answer == b"y\n":
+                          assert "List the tests you ran." in (project / "AGENTS.md").read_text("utf-8")
+                          assert "List the tests you ran." in (project / "CLAUDE.md").read_text("utf-8")
+                      else:
+                          assert not any(project.iterdir())
+
+          digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+          (out / f"{artifact.name}.sha256").write_text(f"{digest}  {artifact.name}\n", "ascii")
+          (out / "source.txt").write_text(f"{commit}\n{target}\n{version}\n", "ascii")
+          print(f"Native archive smoke passed; SHA-256: {digest}  {artifact.name}")
+      - name: Install and test the temporary Homebrew tap
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_ANALYTICS: '1'
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          tap="$RUNNER_TEMP/skillstencil-homebrew-tap"
+          mkdir -p "$tap/Formula"
+          cat > "$tap/Formula/skillstencil.rb" <<'RUBY'
+          class Skillstencil < Formula
+            desc "Preview and sync project rules for coding agents"
+            homepage "https://github.com/torisKR/skillstencil"
+            url "https://github.com/torisKR/skillstencil/archive/refs/tags/v0.3.0.tar.gz"
+            sha256 "044fab8d587c901845a66fed624da402a744ca9969a4ec2578c88685a72bd3b9"
+            license "MIT"
+          
+            depends_on "rust" => :build
+          
+            deny_network_access!
+          
+            def install
+              system "cargo", "install", *std_cargo_args, "--offline"
+            end
+          
+            test do
+              exe = bin/"skillstencil"
+              assert_match "skillstencil #{version}", shell_output("#{exe} --version")
+              project = testpath/"project"
+              project.mkpath
+              cd project do
+                assert_match "Usage: skillstencil", shell_output(exe.to_s)
+                refute_path_exists project/".skillstencil"
+                output = shell_output("#{exe} connect")
+                assert_match "nothing written", output
+                refute_path_exists project/".agents"
+                refute_path_exists project/".claude"
+                system exe, "connect", "--apply"
+                assert_path_exists project/".agents/skills/skillstencil-setup/agents/openai.yaml"
+                assert_path_exists project/".claude/skills/skillstencil-setup/SKILL.md"
+              end
+            end
+          end
+          RUBY
+          git -C "$tap" init -b main
+          git -C "$tap" -c user.name="SkillStencil CI" -c user.email="skillstencil-ci@users.noreply.github.com" add Formula/skillstencil.rb
+          git -C "$tap" -c user.name="SkillStencil CI" -c user.email="skillstencil-ci@users.noreply.github.com" commit -m "Local formula under verification"
+          brew tap toriskr/skillstencil "$tap"
+          brew install --build-from-source toriskr/skillstencil/skillstencil
+          brew test toriskr/skillstencil/skillstencil
+          cp "$tap/Formula/skillstencil.rb" package/skillstencil.rb
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: skillstencil-v0.3.0-${{ matrix.target }}
+          path: package/
+          if-no-files-found: error
+          retention-days: 7
