@@ -1,5 +1,7 @@
 # Ask your existing coding agent to set up SkillStencil
 
+For ordinary project rules, just run `skillstencil` in a terminal. The optional instructions below add a chat shortcut instead.
+
 Use a trusted local project with the SkillStencil executable already available in your terminal and your agent session. In that project's root:
 
 ```sh

@@ -10,23 +10,28 @@
 
 团队改了 PR 检查清单，却忘记更新其中一份副本？SkillStencil 把项目指令和具名技能放在同一个可审查的目录里，再生成两个工具各自需要的文件。CI 可以只读检查源文件和生成结果是否一致。CLI 只使用 Rust 标准库，运行时不需要安装 Codex 或 Claude Code。
 
-## 三步在自己的项目里开始
+## 一条命令开始使用
 
-需要 Rust 1.85 或更高版本以及 Cargo。从 GitHub 安装：
+在目标项目的目录中打开终端，运行：
+
+```sh
+skillstencil
+```
+
+输入一条规则，例如“在 PR 中列出已运行的测试”。查看规则源文件和两个代理指令文件的实际差异。看到 `[y/N]` 时直接按回车，不会保存任何改动；要应用改动，请输入 `y` 并按回车。不需要安装代理，也不需要 API 密钥。
+
+下次仍然运行同一条命令来添加规则。如果已有规则，可在规则提示处直接按回车以同步现有规则。新项目不会安装示例技能，托管区块以外的手写指令也会保留。
+
+<details>
+<summary>尚未安装？使用 Rust 1.85 或更高版本和 Cargo 安装一次</summary>
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
-**已经在用 Codex 或 Claude Code？** [在对话中设置 SkillStencil](docs/use-with-your-model.md)。在自己的项目中运行 `skillstencil connect` 预览，再运行 `skillstencil connect --apply` 添加手动调用的引导技能。如果只想使用终端，可以继续下面的步骤。
+</details>
 
-在终端中进入**你自己的项目目录**。如果已经有代理规则或技能文件，建议从没有未提交更改的 Git 分支开始，方便核对差异。
-
-1. 运行 `skillstencil init --apply` 创建可编辑的模板。在 `.skillstencil/rules.md` 中写一条希望两个代理都遵守的规则。
-2. 运行 `skillstencil sync` 预览改动，不会写入文件。
-3. 确认后，运行 `skillstencil sync --apply` 应用改动。
-
-它不会替换已有的手写指令，只会追加带标记的区块。如果已生成的区块被手动编辑过，或同一路径有自行管理的技能，它会报告冲突，不会覆盖文件。
+可选：[添加在代理中手动调用的引导技能](docs/use-with-your-model.md)。脚本和 CI 仍可使用下面的子命令。无参数运行时，如果输入或输出被重定向，只会显示帮助信息。
 
 ## 90 秒上手
 

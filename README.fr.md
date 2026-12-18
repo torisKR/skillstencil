@@ -10,23 +10,28 @@
 
 Votre équipe a modifié sa liste de contrôle des PR, mais l’un des deux outils suit encore l’ancienne version ? SkillStencil centralise les instructions du projet et les compétences nommées dans un même dossier, puis génère des fichiers Markdown à l’emplacement prévu par chaque agent. En CI, il peut signaler les écarts sans écrire de fichier. La CLI utilise uniquement la bibliothèque standard de Rust et fonctionne sans installer Codex ni Claude Code.
 
-## Démarrer dans votre projet en trois étapes
+## Commencer avec une seule commande
 
-Il vous faut Rust 1.85 ou une version ultérieure, ainsi que Cargo. Installez l’outil depuis GitHub :
+Ouvrez un terminal dans le dossier de votre projet et lancez :
+
+```sh
+skillstencil
+```
+
+Saisissez une règle en une phrase, par exemple « Indiquer les tests exécutés dans chaque PR ». Vérifiez les différences affichées pour la source et les fichiers des deux agents. À la question `[y/N]`, appuyez sur Entrée pour quitter sans rien modifier, ou saisissez `y` puis Entrée pour appliquer les changements. Aucun agent ni aucune clé API ne sont nécessaires.
+
+Relancez la même commande pour ajouter une règle. Si des règles existent déjà, appuyez sur Entrée à la première question pour les synchroniser. Aucun exemple de compétence n’est ajouté à un projet neuf. Les instructions manuscrites hors des blocs gérés sont conservées.
+
+<details>
+<summary>Pas encore installé ? Installation unique avec Rust 1.85 ou ultérieur et Cargo</summary>
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
-**Vous utilisez déjà Codex ou Claude Code ?** [Configurez SkillStencil depuis la conversation](docs/use-with-your-model.md). Dans votre projet, lancez `skillstencil connect` pour prévisualiser, puis `skillstencil connect --apply` pour ajouter la compétence déclenchée manuellement. Vous pouvez aussi suivre la méthode sans agent ci-dessous.
+</details>
 
-Dans votre terminal, placez-vous **dans le dossier de votre projet**. Si vous avez déjà des fichiers de règles ou de compétences, partez d’une branche Git sans modification non commitée pour mieux repérer les changements.
-
-1. Lancez `skillstencil init --apply` pour créer les fichiers de départ. Ajoutez dans `.skillstencil/rules.md` une règle que les deux agents devront suivre.
-2. Lancez `skillstencil sync` pour prévisualiser les changements. Aucun fichier n’est modifié.
-3. Après vérification, lancez `skillstencil sync --apply` pour écrire les changements.
-
-Les instructions rédigées à la main restent intactes : SkillStencil ajoute un bloc délimité. Si un bloc généré a été modifié à la main ou si une compétence indépendante occupe le même chemin, l’outil signale un conflit au lieu d’écraser le fichier.
+Facultatif : [ajouter une compétence à invoquer manuellement dans votre agent](docs/use-with-your-model.md). Les sous-commandes ci-dessous restent disponibles pour les scripts et la CI. Sans argument, si l’entrée ou la sortie est redirigée, seule l’aide est affichée.
 
 ## Essayer en 90 secondes
 

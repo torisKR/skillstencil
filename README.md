@@ -10,23 +10,28 @@ Edit one set of project rules and skills. Preview the Markdown that Codex and Cl
 
 If a PR checklist changes, update it in `.skillstencil/` instead of editing each agent’s copy. Run `sync` locally to inspect the diff, or `doctor` in CI to flag stale files. Neither agent needs to be installed.
 
-## Start in three steps
+## Start with one command
 
-You'll need Rust 1.85 or later with Cargo. Install from GitHub:
+Open a terminal in the project you want to change and run:
+
+```sh
+skillstencil
+```
+
+At the rule prompt, type one sentence, such as `List the tests you ran.` SkillStencil previews the actual changes to the shared source and both agents’ files. At `[y/N]`, press Enter to leave everything untouched, or type `y` and press Enter to write what you reviewed. That’s it. No agent, account, or API key required.
+
+Next time, enter another rule or press Enter at the rule prompt to sync the existing ones. An identical rule isn’t added twice. A new project starts with your rule, not a demo skill. Handwritten instructions outside managed sections stay intact.
+
+<details>
+<summary>Not installed yet? Install once with Rust 1.85+ and Cargo</summary>
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
-**Using Codex or Claude Code already?** [Set up SkillStencil from chat](docs/use-with-your-model.md). In your project, preview with `skillstencil connect`, then run `skillstencil connect --apply` to add the manually invoked onboarding skill. The terminal-only steps below still work.
+</details>
 
-Open a terminal **in your own project's folder**. If you already have agent rule or skill files, start from a clean Git branch so you can review any changes.
-
-1. Run `skillstencil init --apply` to create editable starter files. Edit `.skillstencil/rules.md` to add one rule you want both agents to follow.
-2. Run `skillstencil sync` to preview the changes. It does not write files.
-3. Run `skillstencil sync --apply` to write the changes after you review them.
-
-Existing handwritten instructions are preserved; SkillStencil adds a marked section rather than replacing the file. If it finds an edited managed section or an unmanaged skill at the same path, it reports a conflict instead of overwriting it.
+Optional: [set up a manually invoked skill in your agent](docs/use-with-your-model.md). For scripts and CI, the explicit commands below still work; a bare command with redirected input or output prints help without writing.
 
 [Try it in a temporary folder](#try-it-in-90-seconds) · [Fork a release checklist](examples/mobile-release/.skillstencil) · [Existing files](#what-happens-to-existing-files)
 

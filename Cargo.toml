@@ -1,6 +1,6 @@
 [package]
 name = "skillstencil"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Preview and sync repository rules and skills for Codex and Claude Code."

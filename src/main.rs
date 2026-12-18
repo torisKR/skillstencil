@@ -3,21 +3,20 @@ mod fs_guard;
 mod onboarding;
 mod profile;
 mod render;
+mod wizard;
 use std::{
     env, fs,
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
 
 const HELP: &str = "SkillStencil | share project rules across Codex and Claude Code
 
-With your coding agent (start in the project you want to set up):
-  1. skillstencil connect            Preview the local onboarding skill.
-  2. skillstencil connect --apply    Add the skill after reviewing it.
-  3. Open your agent in that project, and start your message with:
-     Codex:       $skillstencil-setup Help me set up my project rules.
-     Claude Code: /skillstencil-setup Help me set up my project rules.
+Getting started: open your project folder in a terminal and run
+  skillstencil    Enter a shared rule, preview the changes, then choose whether to write.
 
+Optional commands for automation and agent-assisted setup:
 Usage: skillstencil <connect|init|sync|doctor> [--root DIR] [--apply]
 
   connect  Preview project-local skill files. --apply adds missing files.
@@ -25,17 +24,18 @@ Usage: skillstencil <connect|init|sync|doctor> [--root DIR] [--apply]
   sync     Preview agent file changes. --apply writes managed outputs.
   doctor   Check for drift without writing. Exit 1 means drift.
 
-Runs in the current directory unless --root is specified. Without --apply
-nothing is written. Conflicts or invalid inputs exit 2. SkillStencil does not
+Runs in the current directory unless --root is specified. Subcommands without
+--apply never write files. Conflicts or invalid inputs exit 2. SkillStencil does not
 launch agents, sign in, use the network, or access user-wide settings.";
 
+#[derive(PartialEq, Eq)]
 struct Target {
     path: String,
     old: Option<String>,
     new: String,
 }
 
-fn diff(old: &str, new: &str) {
+fn diff(out: &mut impl Write, old: &str, new: &str) -> io::Result<()> {
     // Common prefix/suffix make one deterministic, human-readable changed hunk.
     // Preserve final-newline changes rather than comparing str::lines() alone.
     let a: Vec<_> = old.split_inclusive('\n').collect();
@@ -47,18 +47,20 @@ fn diff(old: &str, new: &str) {
         .zip(b[p..].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    println!("  @@ from line {} @@", p + 1);
+    writeln!(out, "  @@ from line {} @@", p + 1)?;
     for (prefix, lines) in [('-', &a[p..a.len() - s]), ('+', &b[p..b.len() - s])] {
         for line in lines {
-            println!(
+            writeln!(
+                out,
                 "{prefix}{}",
                 line.trim_end_matches('\n').trim_end_matches('\r')
-            );
+            )?;
             if !line.ends_with('\n') {
-                println!("  (no final newline)");
+                writeln!(out, "  (no final newline)")?;
             }
         }
     }
+    Ok(())
 }
 
 fn project(dir: &Path) -> Result<PathBuf, String> {
@@ -79,6 +81,11 @@ fn project(dir: &Path) -> Result<PathBuf, String> {
 fn run() -> Result<u8, String> {
     let mut args = env::args_os().skip(1);
     let Some(command) = args.next() else {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() {
+            onboarding::check_root(Path::new("."))?;
+            let root = project(Path::new("."))?;
+            return wizard::run(&root, io::stdin().lock(), io::stdout().lock());
+        }
         println!("{HELP}");
         return Ok(0);
     };
@@ -141,7 +148,12 @@ fn run() -> Result<u8, String> {
             t.path
         );
         if command != "doctor" && !apply {
-            diff(t.old.as_deref().unwrap_or(""), &t.new);
+            diff(
+                &mut io::stdout().lock(),
+                t.old.as_deref().unwrap_or(""),
+                &t.new,
+            )
+            .map_err(|e| e.to_string())?;
         }
     }
     if apply {

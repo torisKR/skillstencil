@@ -567,3 +567,17 @@ fn connect_fails_closed_for_symlinked_legacy_command_and_ancestor() {
     }
     assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
 }
+
+#[test]
+fn no_args_without_a_terminal_still_prints_help_and_writes_nothing() {
+    let repo = Repo::new();
+    let result = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+        .current_dir(&repo.0)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout)
+        .unwrap()
+        .contains("Usage: skillstencil"));
+    assert_eq!(fs::read_dir(&repo.0).unwrap().count(), 0);
+}

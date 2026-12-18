@@ -65,13 +65,7 @@ pub fn read(root: &Path, rel: &str) -> Result<Option<String>, String> {
             f.take(MAX + 1)
                 .read_to_string(&mut data)
                 .map_err(|_| format!("{rel}: not readable UTF-8 text"))?;
-            if data.len() as u64 > MAX
-                || data.chars().any(|c| {
-                    (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                        || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
-                || data.replace("\r\n", "").contains('\r')
-            {
+            if !supported_text(&data) {
                 return Err(format!("{rel}: not supported plain text"));
             }
             Ok(Some(data))
@@ -79,6 +73,15 @@ pub fn read(root: &Path, rel: &str) -> Result<Option<String>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("{rel}: {e}")),
     }
+}
+
+pub(crate) fn supported_text(data: &str) -> bool {
+    data.len() as u64 <= MAX
+        && !data.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        && !data.replace("\r\n", "").contains('\r')
 }
 
 pub fn write(root: &Path, rel: &str, old: Option<&str>, new: &str) -> Result<(), String> {

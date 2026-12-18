@@ -5,8 +5,8 @@ use std::{
     path::Path,
 };
 
-const RULES: &str = ".skillstencil/rules.md";
-const MANIFEST: &str = ".skillstencil/skills.tsv";
+pub(crate) const RULES: &str = ".skillstencil/rules.md";
+pub(crate) const MANIFEST: &str = ".skillstencil/skills.tsv";
 const INDEX: &str = ".skillstencil/generated.tsv";
 const INDEX_HEADER: &str = "# SkillStencil inventory v1; managed, one emitted name per line.\n";
 const SAMPLE: &[(&str,&str)] = &[
@@ -53,15 +53,18 @@ fn required(root: &Path, path: &str) -> Result<String, String> {
 
 fn source(root: &Path, path: &str) -> Result<String, String> {
     let s = required(root, path)?;
-    if s.len() > 16 * 1024 {
-        return Err(format!("{path}: exceeds 16 KiB"));
-    }
-    render::validate_prose(&s).map_err(|e| format!("{path}: {e}"))?;
+    validate_source(path, &s)?;
     Ok(s)
 }
 
-fn load(root: &Path) -> Result<BTreeMap<String, String>, String> {
-    let manifest = required(root, MANIFEST)?;
+pub(crate) fn validate_source(path: &str, s: &str) -> Result<(), String> {
+    if s.len() > 16 * 1024 {
+        return Err(format!("{path}: exceeds 16 KiB"));
+    }
+    render::validate_prose(s).map_err(|e| format!("{path}: {e}"))
+}
+
+fn load(manifest: &str) -> Result<BTreeMap<String, String>, String> {
     let mut entries = BTreeMap::new();
     for (i, line) in manifest.lines().enumerate() {
         if line.trim().is_empty() || line.starts_with('#') {
@@ -126,8 +129,14 @@ where
 }
 
 pub fn sync(root: &Path) -> Result<Vec<Target>, String> {
-    let body = source(root, RULES)?;
-    let entries = load(root)?;
+    let body = required(root, RULES)?;
+    sync_sources(root, &body, &required(root, MANIFEST)?)
+}
+
+/// Render in memory, including when the editable sources have not been saved yet.
+pub(crate) fn sync_sources(root: &Path, body: &str, manifest: &str) -> Result<Vec<Target>, String> {
+    validate_source(RULES, body)?;
+    let entries = load(manifest)?;
     let old_index = fs_guard::read(root, INDEX)?;
     if let Some(ref old) = old_index {
         let normalized = old.replace("\r\n", "\n");
@@ -152,7 +161,7 @@ pub fn sync(root: &Path) -> Result<Vec<Target>, String> {
     let mut targets = Vec::new();
     for a in ADAPTERS {
         let old = fs_guard::read(root, a.rules)?;
-        let new = render_with_eol(old.as_deref(), |s| render::rules(s.unwrap_or(""), &body))
+        let new = render_with_eol(old.as_deref(), |s| render::rules(s.unwrap_or(""), body))
             .map_err(|e| format!("{}: {e}", a.rules))?;
         targets.push(Target {
             path: a.rules.into(),

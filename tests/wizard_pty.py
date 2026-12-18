@@ -1,0 +1,207 @@
+"""Unix terminal acceptance tests: python3 tests/wizard_pty.py path/to/skillstencil."""
+import errno
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstencil"
+
+
+class Terminal:
+    def __init__(self, root):
+        self.master, slave = pty.openpty()
+        self.output = b""
+        try:
+            self.child = subprocess.Popen([BIN], cwd=root, stdin=slave, stdout=slave, stderr=slave)
+        finally:
+            os.close(slave)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait()
+        os.close(self.master)
+
+    def until(self, marker):
+        deadline = time.monotonic() + 5
+        while marker.encode() not in self.output:
+            wait = max(0.0, deadline - time.monotonic())
+            if not select.select([self.master], [], [], wait)[0]:
+                raise AssertionError(f"timeout: {marker!r}, {self.output!r}")
+            try:
+                chunk = os.read(self.master, 65536)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                chunk = b""
+            if not chunk:
+                raise AssertionError(f"no {marker!r}: {self.output!r}")
+            self.output += chunk
+
+    def send(self, line):
+        os.write(self.master, line.encode())
+
+    def exit(self, code=0):
+        assert self.child.wait(timeout=5) == code, self.output
+
+
+def snapshot(root):
+    return {p.relative_to(root): ("symlink", os.readlink(p)) if p.is_symlink()
+            else p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+
+class Wizard(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+
+    def put(self, path, text):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode())
+
+    def command(self, *args):
+        result = subprocess.run([BIN, *args], cwd=self.root, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def start(self, session, rule):
+        session.until("Rule (one line")
+        session.send(rule + "\n")
+
+    def preview(self, session, rule):
+        self.start(session, rule)
+        session.until("[y/N]")
+
+    def test_first_run_enter_no_eof_and_interrupt_write_nothing(self):
+        for cancel in ("\n", "n\n", "maybe\n", "\x04", None):
+            with self.subTest(cancel=cancel), Terminal(self.root) as t:
+                self.preview(t, "테스트 결과를 적어 주세요.")
+                self.assertIn("+- 테스트 결과를 적어 주세요.".encode(), t.output)
+                self.assertIn(b"create  CLAUDE.md", t.output)
+                self.assertEqual(snapshot(self.root), {})
+                if cancel is None:
+                    t.child.send_signal(signal.SIGINT)
+                    t.exit(-signal.SIGINT)
+                else:
+                    t.send(cancel)
+                    t.until("Cancelled.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), {})
+
+    def test_empty_first_rule_cancels(self):
+        with Terminal(self.root) as t:
+            self.start(t, "")
+            t.until("Cancelled.")
+            t.exit()
+        self.assertFalse(snapshot(self.root))
+
+    def test_apply_matches_preview_preserves_handwritten_and_is_idempotent(self):
+        self.put("AGENTS.md", "My own notes\r\n")
+        rule = "Test a restored save."
+        before = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            self.assertEqual(snapshot(self.root), before)
+            self.assertEqual(t.output.count(("+- " + rule).encode()), 3)
+            t.send("YES\n")
+            t.until("Applied 5 file change(s)")
+            t.exit()
+        self.assertTrue((self.root / "AGENTS.md").read_bytes().startswith(b"My own notes\r\n"))
+        self.assertFalse((self.root / ".agents").exists())
+        self.assertIn(rule, (self.root / "CLAUDE.md").read_text())
+        self.command("doctor")
+        completed = snapshot(self.root)
+        for text in ("", rule):
+            with Terminal(self.root) as t:
+                self.start(t, text)
+                t.until("Already up to date")
+                t.exit()
+            self.assertEqual(snapshot(self.root), completed)
+
+    def test_existing_catalog_and_skill_remain_intact_and_drift_can_be_synced(self):
+        self.command("init", "--apply")
+        rule = "Recreate the last saved game."
+        src = self.root / ".skillstencil/rules.md"
+        original = src.read_bytes().replace(b"\n", b"\r\n")
+        src.write_bytes(original)
+        catalog = (self.root / ".skillstencil/skills.tsv").read_bytes()
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            self.assertIn(b".agents/skills/review-patch/SKILL.md", t.output)
+            t.send("y\n")
+            t.until("Applied ")
+            t.exit()
+        self.assertEqual(src.read_bytes(), original + f"- {rule}\r\n".encode())
+        self.assertEqual((self.root / ".skillstencil/skills.tsv").read_bytes(), catalog)
+        self.command("doctor")
+        self.put(".skillstencil/rules.md", "Use the newer rule.\n")
+        with Terminal(self.root) as t:
+            self.preview(t, "")
+            t.send("y\n")
+            t.until("Applied 2 file change(s)")
+            t.exit()
+        self.command("doctor")
+
+    def test_concurrent_edit_after_preview_aborts_before_first_write(self):
+        with Terminal(self.root) as t:
+            self.preview(t, "List tests.")
+            self.put("CLAUDE.md", "Written after preview.\n")
+            now = snapshot(self.root)
+            t.send("y\n")
+            t.until("changed since preview")
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), now)
+
+    def test_input_conflict_or_link_prevents_partial_application(self):
+        for case in ("invalid-existing", "skill-collision", "symlink", "orphan", "edited", "partial", "invalid-entry"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as sub:
+                self.root = Path(sub).resolve()
+                rule = "List tests."
+                if case in ("invalid-existing", "skill-collision", "edited"):
+                    self.command("init", "--apply")
+                if case == "invalid-existing":
+                    self.put(".skillstencil/rules.md", "@invalid-import\n")
+                elif case == "skill-collision":
+                    self.put(".claude/skills/review-patch/SKILL.md", "I wrote this.\n")
+                elif case == "symlink":
+                    (self.root / "CLAUDE.md").symlink_to(self.root / "missing")
+                elif case == "orphan":
+                    self.put("AGENTS.md", "<!-- skillstencil:end -->\n")
+                elif case == "edited":
+                    self.command("sync", "--apply")
+                    path = self.root / "AGENTS.md"
+                    path.write_bytes(path.read_bytes().replace(b"Working agreements", b"Custom agreements"))
+                elif case == "partial":
+                    self.put(".skillstencil/rules.md", "No catalog.\n")
+                else:
+                    rule = "@no-import"
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, rule)
+                    t.until("skillstencil: ")
+                    t.exit(2)
+                    self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_piped_input_does_not_launch_wizard(self):
+        result = subprocess.run([BIN], input=b"Rule.\ny\n", cwd=self.root, capture_output=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"Usage:", result.stdout)
+        self.assertNotIn(b"Rule (one line", result.stdout)
+        self.assertFalse(snapshot(self.root))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
