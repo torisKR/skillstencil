@@ -1,0 +1,93 @@
+//! Render deterministic, reviewable documents; protect handwritten instructions.
+const TAG: &str = "<!-- skillstencil:";
+const BEGIN: &str = "<!-- skillstencil:rules:v1 ";
+const END: &str = "<!-- skillstencil:end -->";
+const STAMP: &str = "<!-- skillstencil:skill:v1 ";
+
+// FNV-1a detects ordinary manual edits. It authenticates neither content nor author.
+fn checksum(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf29ce484222325_u64, |n, b| {
+        (n ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
+}
+
+pub fn rules(old: &str, rules: &str) -> Result<String, String> {
+    let body = format!("{}\n", rules.trim_end_matches('\n'));
+    let block = format!("{BEGIN}{} -->\n{body}{END}", checksum(&body));
+    if !old.contains(TAG) {
+        let sep = if old.is_empty() {
+            ""
+        } else if old.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        return Ok(format!("{old}{sep}{block}\n"));
+    }
+    if old.matches(TAG).count() != 2 {
+        return Err("unexpected or duplicate managed markers".into());
+    }
+    let (before, rest) = old
+        .split_once(BEGIN)
+        .ok_or("invalid managed rules marker")?;
+    let (stamp, rest) = rest
+        .split_once(" -->\n")
+        .ok_or("invalid managed rules header")?;
+    let (previous, after) = rest.split_once(END).ok_or("missing managed rules end")?;
+    if !(before.is_empty() || before.ends_with('\n'))
+        || !(after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
+        || stamp != checksum(previous)
+    {
+        return Err(
+            "managed rules changed; reconcile edits with .skillstencil/rules.md first".into(),
+        );
+    }
+    Ok(format!("{before}{block}{after}"))
+}
+
+pub fn skill(
+    old: Option<&str>,
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<String, String> {
+    if let Some(old) = old {
+        let (previous, last) = old
+            .rsplit_once(STAMP)
+            .ok_or("unmanaged skill already exists")?;
+        if previous.contains(TAG) || last != format!("{} -->\n", checksum(previous)) {
+            return Err("managed skill changed; reconcile edits with the source first".into());
+        }
+    }
+    // Wrapping in single quotes and doubling internal quotes keeps descriptions scalar YAML.
+    let payload = format!(
+        "---\nname: '{name}'\ndescription: '{}'\n---\n\n{}\n\n",
+        description.replace('\'', "''"),
+        body.trim_end_matches('\n')
+    );
+    Ok(format!("{payload}{STAMP}{} -->\n", checksum(&payload)))
+}
+
+pub fn validate_prose(raw: &str) -> Result<(), String> {
+    if raw.trim().is_empty() {
+        return Err("empty instructions".into());
+    }
+    // Keep sources text-only; no imports, shell interpolation or embedded metadata.
+    if raw.contains(TAG)
+        || raw.contains('@')
+        || raw.contains("!`")
+        || raw.lines().any(|l| {
+            let s = l.trim_start();
+            let fence = s.trim_start_matches(['`', '~']);
+            (fence.len() != s.len() && fence.trim_start().starts_with('!'))
+                || s.trim_end() == "---"
+                || s.trim_end() == "..."
+        })
+    {
+        return Err(
+            "reserved marker, @ import, YAML delimiter, or dynamic shell syntax in source".into(),
+        );
+    }
+    Ok(())
+}

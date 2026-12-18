@@ -1,0 +1,157 @@
+mod adapters;
+mod fs_guard;
+mod profile;
+mod render;
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+const HELP: &str = "SkillStencil | portable project rules and skills
+
+Usage: skillstencil <init|sync|doctor> [--root DIR] [--apply]
+
+  init    Preview sample source files. --apply creates only missing ones.
+  sync    Preview exact line changes. --apply writes managed outputs.
+  doctor  Compare source and output; never write. Exit 1 means drift.
+
+Runs in the current directory unless --root is specified. No network, hooks,
+agent calls or package installs. Conflicts or invalid inputs exit 2.
+Inspect all source instructions before applying them to trusted projects.";
+
+struct Target {
+    path: String,
+    old: Option<String>,
+    new: String,
+}
+
+fn diff(old: &str, new: &str) {
+    // Common prefix/suffix make one deterministic, human-readable changed hunk.
+    // Preserve final-newline changes rather than comparing str::lines() alone.
+    let a: Vec<_> = old.split_inclusive('\n').collect();
+    let b: Vec<_> = new.split_inclusive('\n').collect();
+    let p = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let s = a[p..]
+        .iter()
+        .rev()
+        .zip(b[p..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    println!("  @@ from line {} @@", p + 1);
+    for (prefix, lines) in [('-', &a[p..a.len() - s]), ('+', &b[p..b.len() - s])] {
+        for line in lines {
+            println!(
+                "{prefix}{}",
+                line.trim_end_matches('\n').trim_end_matches('\r')
+            );
+            if !line.ends_with('\n') {
+                println!("  (no final newline)");
+            }
+        }
+    }
+}
+
+fn project(dir: &Path) -> Result<PathBuf, String> {
+    let md = fs::symlink_metadata(dir).map_err(|e| format!("project directory: {e}"))?;
+    if !md.is_dir() || md.file_type().is_symlink() {
+        return Err("choose a real project directory, not a symlink".into());
+    }
+    let root = fs::canonicalize(dir).map_err(|e| e.to_string())?;
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .and_then(|p| fs::canonicalize(p).ok());
+    if root.parent().is_none() || home.as_ref() == Some(&root) {
+        return Err("choose a project directory, not your home or filesystem root".into());
+    }
+    Ok(root)
+}
+
+fn run() -> Result<u8, String> {
+    let mut args = env::args_os().skip(1);
+    let Some(command) = args.next() else {
+        println!("{HELP}");
+        return Ok(0);
+    };
+    let command = command.to_str().ok_or("invalid command")?;
+    if matches!(command, "help" | "--help" | "-h") {
+        println!("{HELP}");
+        return Ok(0);
+    }
+    if matches!(command, "--version" | "-V") {
+        println!("skillstencil {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
+    if !matches!(command, "init" | "sync" | "doctor") {
+        return Err("expected init, sync or doctor (see --help)".into());
+    }
+    let mut dir = None;
+    let mut apply = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--apply") if !apply && command != "doctor" => apply = true,
+            Some("--root") if dir.is_none() => {
+                dir = Some(PathBuf::from(
+                    args.next().ok_or("--root needs a directory")?,
+                ))
+            }
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(0);
+            }
+            _ => return Err("unknown, duplicate, or unsupported option (see --help)".into()),
+        }
+    }
+    let root = project(&dir.unwrap_or_else(|| PathBuf::from(".")))?;
+    let plan = if command == "init" {
+        profile::init(&root)?
+    } else {
+        profile::sync(&root)?
+    };
+    let mut changes = 0;
+    for t in &plan {
+        if t.old.as_deref() == Some(t.new.as_str()) {
+            println!("current  {}", t.path);
+            continue;
+        }
+        changes += 1;
+        println!(
+            "{}  {}",
+            if t.old.is_none() {
+                "create "
+            } else {
+                "update "
+            },
+            t.path
+        );
+        if command != "doctor" && !apply {
+            diff(t.old.as_deref().unwrap_or(""), &t.new);
+        }
+    }
+    if apply {
+        for t in &plan {
+            if t.old.as_deref() != Some(t.new.as_str()) {
+                fs_guard::write(&root, &t.path, t.old.as_deref(), &t.new)?;
+            }
+        }
+        println!("Applied {changes} file change(s).");
+    } else if changes == 0 {
+        println!("Up to date.");
+    } else if command == "doctor" {
+        println!("Drift: {changes} file(s). Run sync to preview.");
+        return Ok(1);
+    } else {
+        println!("Preview: {changes} change(s); nothing written. Repeat with --apply to write.");
+    }
+    Ok(0)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("skillstencil: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
