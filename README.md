@@ -18,6 +18,8 @@ You'll need Rust 1.85 or later with Cargo. Install from GitHub:
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
+**Using Codex or Claude Code already?** [Set up SkillStencil from chat](docs/use-with-your-model.md). In your project, preview with `skillstencil connect`, then run `skillstencil connect --apply` to add the manually invoked onboarding skill. The terminal-only steps below still work.
+
 Open a terminal **in your own project's folder**. If you already have agent rule or skill files, start from a clean Git branch so you can review any changes.
 
 1. Run `skillstencil init --apply` to create editable starter files. Edit `.skillstencil/rules.md` to add one rule you want both agents to follow.

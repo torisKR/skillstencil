@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 const MAX: u64 = 256 * 1024;
 
-fn linked(md: &fs::Metadata) -> bool {
+pub(crate) fn linked(md: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

@@ -18,6 +18,8 @@
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
+**已经在用 Codex 或 Claude Code？** [在对话中设置 SkillStencil](docs/use-with-your-model.md)。在自己的项目中运行 `skillstencil connect` 预览，再运行 `skillstencil connect --apply` 添加手动调用的引导技能。如果只想使用终端，可以继续下面的步骤。
+
 在终端中进入**你自己的项目目录**。如果已经有代理规则或技能文件，建议从没有未提交更改的 Git 分支开始，方便核对差异。
 
 1. 运行 `skillstencil init --apply` 创建可编辑的模板。在 `.skillstencil/rules.md` 中写一条希望两个代理都遵守的规则。

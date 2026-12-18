@@ -9,7 +9,7 @@ static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Repo(PathBuf);
 impl Repo {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "skillstencil-test-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -316,4 +316,254 @@ fn crlf_clone_stays_current_and_preserves_existing_crlf_notes() {
     let result = r.get("CLAUDE.md");
     assert!(result.starts_with("Handwritten\r\n"));
     assert!(!result.replace("\r\n", "").contains('\n'));
+}
+
+const CODEX_ONBOARD: &str = ".agents/skills/skillstencil-setup/SKILL.md";
+const CODEX_POLICY: &str = ".agents/skills/skillstencil-setup/agents/openai.yaml";
+const CLAUDE_ONBOARD: &str = ".claude/skills/skillstencil-setup/SKILL.md";
+
+#[test]
+fn connect_previews_the_three_paths_without_writing_any_files() {
+    let r = Repo::new();
+    let preview = String::from_utf8(r.cli("connect", false, 0).stdout).unwrap();
+    assert!(preview.contains(CODEX_ONBOARD));
+    assert!(preview.contains(CLAUDE_ONBOARD));
+    assert!(preview.contains(CODEX_POLICY));
+    assert!(preview.contains("+  allow_implicit_invocation: false"));
+    assert!(preview.contains("+disable-model-invocation: true"));
+    assert!(preview.contains("nothing written"));
+    assert!(preview.contains(&format!("Project folder: {:?}", r.0)));
+    assert_eq!(fs::read_dir(&r.0).unwrap().count(), 0);
+}
+
+#[test]
+fn connect_registers_only_the_project_skill_and_works_twice() {
+    let r = Repo::new();
+    r.put("AGENTS.md", "My own Codex rules.\n");
+    r.put("CLAUDE.md", "My own Claude Code rules.\n");
+    let first = String::from_utf8(r.cli("connect", true, 0).stdout).unwrap();
+    assert!(first.contains("Applied 3"));
+    assert!(first.contains("$skillstencil-setup"));
+    assert!(first.contains("/skillstencil-setup"));
+    let content = r.get(CODEX_ONBOARD);
+    let claude = r.get(CLAUDE_ONBOARD);
+    assert_eq!(
+        content,
+        claude.replace("disable-model-invocation: true\n", "")
+    );
+    assert!(r
+        .get(CODEX_POLICY)
+        .contains("policy:\n  allow_implicit_invocation: false\n"));
+    assert!(content.starts_with("---\nname: skillstencil-setup\ndescription:"));
+    assert!(content.contains("ask about") || content.contains("ask what rule"));
+    assert!(content.contains("Ask before saving the draft"));
+    assert!(content.contains("Apply only after separate explicit approval"));
+    assert!(!content.contains(concat!("!", "`")));
+    assert!(!content.contains("allowed-tools:"));
+    assert!(!content.contains("hooks:"));
+    assert!(!r.exists(".skillstencil"));
+    assert_eq!(r.get("AGENTS.md"), "My own Codex rules.\n");
+    assert_eq!(r.get("CLAUDE.md"), "My own Claude Code rules.\n");
+    let second = String::from_utf8(r.cli("connect", true, 0).stdout).unwrap();
+    assert!(second.contains("Applied 0"));
+}
+
+#[test]
+fn connect_preflights_both_agents_before_writing_the_first() {
+    let r = Repo::new();
+    r.put(CLAUDE_ONBOARD, "# A skill I already wrote\n");
+    let err = String::from_utf8(r.cli("connect", true, 2).stderr).unwrap();
+    assert!(err.contains(CLAUDE_ONBOARD));
+    assert!(err.contains("leaves it untouched"));
+    assert_eq!(r.get(CLAUDE_ONBOARD), "# A skill I already wrote\n");
+    assert!(!r.exists(CODEX_ONBOARD));
+}
+
+#[test]
+fn connect_does_not_adopt_a_skill_folder_with_sidecars() {
+    let r = Repo::new();
+    r.put(
+        ".claude/skills/skillstencil-setup/existing.txt",
+        "Leave this.\n",
+    );
+    r.cli("connect", true, 2);
+    assert!(!r.exists(CODEX_ONBOARD));
+    assert!(!r.exists(CLAUDE_ONBOARD));
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_does_not_follow_symlinked_agent_directory() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new();
+    let outside = Repo::new();
+    symlink(&outside.0, r.0.join(".claude")).unwrap();
+    let err = String::from_utf8(r.cli("connect", true, 2).stderr).unwrap();
+    assert!(err.contains("symbolic links"));
+    assert!(!r.exists(CODEX_ONBOARD));
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
+}
+
+#[test]
+fn beginner_conversation_maps_to_a_rules_only_draft_and_review() {
+    let r = Repo::new();
+    r.cli("connect", true, 0);
+    r.put("AGENTS.md", "# Handwritten\n\nKeep this.\n");
+    // Simulate the two exact source edits proposed and approved in chat,
+    // without making a model request during the test.
+    r.put(SOURCE, "# Pull requests\n\nList tests that passed.\n");
+    r.put(LIST, "# No reusable skills yet.\n");
+    let preview = String::from_utf8(r.cli("sync", false, 0).stdout).unwrap();
+    assert_eq!(preview.matches("+List tests that passed.").count(), 2);
+    assert!(!r.exists("CLAUDE.md"));
+    assert_eq!(r.get("AGENTS.md"), "# Handwritten\n\nKeep this.\n");
+    r.cli("sync", true, 0);
+    r.cli("doctor", false, 0);
+    assert!(r.get("CLAUDE.md").contains("List tests that passed."));
+    assert!(r
+        .get("AGENTS.md")
+        .starts_with("# Handwritten\n\nKeep this.\n"));
+    assert!(r.exists(CODEX_ONBOARD) && r.exists(CLAUDE_ONBOARD));
+}
+
+#[test]
+fn connect_rejects_unexpected_options_and_home_scope() {
+    let r = Repo::new();
+    let o = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+        .current_dir(&r.0)
+        .args(["connect", "--apply", "--global"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!r.exists(CODEX_ONBOARD));
+    let o = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+        .current_dir(&r.0)
+        .env("HOME", &r.0)
+        .env("USERPROFILE", &r.0)
+        .args(["connect", "--apply"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(!r.exists(CODEX_ONBOARD));
+}
+
+#[test]
+fn partial_install_with_different_policy_never_publishes_the_markdown() {
+    let r = Repo::new();
+    let enabled = "policy:\n  allow_implicit_invocation: true\n";
+    r.put(CODEX_POLICY, enabled);
+    let out = r.cli("connect", true, 2);
+    assert!(String::from_utf8_lossy(&out.stderr).contains(CODEX_POLICY));
+    assert_eq!(r.get(CODEX_POLICY), enabled);
+    assert!(!r.exists(CODEX_ONBOARD));
+    assert!(!r.exists(CLAUDE_ONBOARD));
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_does_not_follow_symlinked_codex_metadata_directory() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new();
+    let outside = Repo::new();
+    let path = r.0.join(CODEX_POLICY).parent().unwrap().to_path_buf();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    symlink(&outside.0, &path).unwrap();
+    let err = String::from_utf8(r.cli("connect", true, 2).stderr).unwrap();
+    assert!(err.contains("symbolic links"));
+    assert!(!r.exists(CODEX_ONBOARD));
+    assert!(!r.exists(CLAUDE_ONBOARD));
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
+}
+
+#[test]
+fn unexpected_codex_metadata_sidecar_preflights_before_any_writes() {
+    let r = Repo::new();
+    r.put(
+        ".agents/skills/skillstencil-setup/agents/local.yaml",
+        "Keep it.",
+    );
+    r.cli("connect", true, 2);
+    assert!(!r.exists(CODEX_POLICY));
+    assert!(!r.exists(CODEX_ONBOARD));
+    assert!(!r.exists(CLAUDE_ONBOARD));
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_rejects_root_alias_even_if_only_ancestor_is_linked() {
+    use std::os::unix::fs::symlink;
+    let r = Repo::new();
+    let outside = Repo::new();
+    fs::create_dir(outside.0.join("project")).unwrap();
+    symlink(&outside.0, r.0.join("alias")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+        .args(["connect", "--apply", "--root"])
+        .arg(r.0.join("alias/project"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is linked"));
+    assert!(!outside.exists("project/.agents"));
+}
+
+#[test]
+fn connect_rejects_parent_traversal_in_project_selection() {
+    let r = Repo::new();
+    fs::create_dir(r.0.join("another")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+        .args(["connect", "--apply", "--root"])
+        .arg(r.0.join("another/.."))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("without .."));
+    assert!(!r.exists(CODEX_ONBOARD));
+}
+
+const LEGACY_CLAUDE_ONBOARD: &str = ".claude/commands/skillstencil-setup.md";
+
+#[test]
+fn connect_never_masks_an_existing_claude_project_command() {
+    let r = Repo::new();
+    // A legacy command need not be readable or parseable; its presence is enough.
+    let old = [0xff, 0x00, 0x7f];
+    let file = r.0.join(LEGACY_CLAUDE_ONBOARD);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, old).unwrap();
+    for apply in [false, true] {
+        let out = r.cli("connect", apply, 2);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(LEGACY_CLAUDE_ONBOARD));
+        assert!(err.contains("same-named project command"));
+        assert_eq!(fs::read(&file).unwrap(), old);
+        assert!(!r.exists(CODEX_POLICY));
+        assert!(!r.exists(CODEX_ONBOARD));
+        assert!(!r.exists(CLAUDE_ONBOARD));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn connect_fails_closed_for_symlinked_legacy_command_and_ancestor() {
+    use std::os::unix::fs::symlink;
+    let outside = Repo::new();
+    for linked_parent in [false, true] {
+        let r = Repo::new();
+        let path = r.0.join(LEGACY_CLAUDE_ONBOARD);
+        if linked_parent {
+            fs::create_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+            symlink(&outside.0, path.parent().unwrap()).unwrap();
+        } else {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(outside.0.join("missing.md"), &path).unwrap();
+        }
+        for apply in [false, true] {
+            let o = r.cli("connect", apply, 2);
+            assert!(String::from_utf8_lossy(&o.stderr).contains("symbolic links"));
+            assert!(!r.exists(CODEX_POLICY));
+            assert!(!r.exists(CODEX_ONBOARD));
+            assert!(!r.exists(CLAUDE_ONBOARD));
+        }
+    }
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 0);
 }

@@ -20,6 +20,8 @@ Rust 1.85 以降と Cargo が必要です。GitHub からインストールし�
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
+**Codex や Claude Code を使っている方へ。** [チャットから SkillStencil を設定](docs/use-with-your-model.md)できます。プロジェクトで `skillstencil connect` を実行して確認し、`skillstencil connect --apply` で手動起動用のスキルを追加します。ターミナルだけで使う場合は下の手順へ。
+
 ターミナルで**自分のプロジェクトのフォルダー**を開きます。すでにエージェントのルールやスキルのファイルがある場合は、差分を確認できるように未コミットの変更がない Git ブランチから始めてください。
 
 1. `skillstencil init --apply` で編集用のひな形を作成します。`.skillstencil/rules.md` に両方のエージェントに守ってほしいルールを一つ追加します。

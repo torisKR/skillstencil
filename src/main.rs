@@ -1,5 +1,6 @@
 mod adapters;
 mod fs_guard;
+mod onboarding;
 mod profile;
 mod render;
 use std::{
@@ -8,17 +9,25 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "SkillStencil | portable project rules and skills
+const HELP: &str = "SkillStencil | share project rules across Codex and Claude Code
 
-Usage: skillstencil <init|sync|doctor> [--root DIR] [--apply]
+With your coding agent (start in the project you want to set up):
+  1. skillstencil connect            Preview the local onboarding skill.
+  2. skillstencil connect --apply    Add the skill after reviewing it.
+  3. Open your agent in that project, and start your message with:
+     Codex:       $skillstencil-setup Help me set up my project rules.
+     Claude Code: /skillstencil-setup Help me set up my project rules.
 
-  init    Preview sample source files. --apply creates only missing ones.
-  sync    Preview exact line changes. --apply writes managed outputs.
-  doctor  Compare source and output; never write. Exit 1 means drift.
+Usage: skillstencil <connect|init|sync|doctor> [--root DIR] [--apply]
 
-Runs in the current directory unless --root is specified. No network, hooks,
-agent calls or package installs. Conflicts or invalid inputs exit 2.
-Inspect all source instructions before applying them to trusted projects.";
+  connect  Preview project-local skill files. --apply adds missing files.
+  init     Preview editable starter files. --apply creates missing files.
+  sync     Preview agent file changes. --apply writes managed outputs.
+  doctor   Check for drift without writing. Exit 1 means drift.
+
+Runs in the current directory unless --root is specified. Without --apply
+nothing is written. Conflicts or invalid inputs exit 2. SkillStencil does not
+launch agents, sign in, use the network, or access user-wide settings.";
 
 struct Target {
     path: String,
@@ -82,8 +91,8 @@ fn run() -> Result<u8, String> {
         println!("skillstencil {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
-    if !matches!(command, "init" | "sync" | "doctor") {
-        return Err("expected init, sync or doctor (see --help)".into());
+    if !matches!(command, "connect" | "init" | "sync" | "doctor") {
+        return Err("expected connect, init, sync or doctor (see --help)".into());
     }
     let mut dir = None;
     let mut apply = false;
@@ -102,11 +111,18 @@ fn run() -> Result<u8, String> {
             _ => return Err("unknown, duplicate, or unsupported option (see --help)".into()),
         }
     }
-    let root = project(&dir.unwrap_or_else(|| PathBuf::from(".")))?;
-    let plan = if command == "init" {
-        profile::init(&root)?
-    } else {
-        profile::sync(&root)?
+    let requested = dir.unwrap_or_else(|| PathBuf::from("."));
+    if command == "connect" {
+        onboarding::check_root(&requested)?;
+    }
+    let root = project(&requested)?;
+    if command == "connect" {
+        println!("Project folder: {root:?}");
+    }
+    let plan = match command {
+        "connect" => onboarding::connect(&root)?,
+        "init" => profile::init(&root)?,
+        _ => profile::sync(&root)?,
     };
     let mut changes = 0;
     for t in &plan {
@@ -142,6 +158,11 @@ fn run() -> Result<u8, String> {
         return Ok(1);
     } else {
         println!("Preview: {changes} change(s); nothing written. Repeat with --apply to write.");
+    }
+    if command == "connect" && (apply || changes == 0) {
+        println!("Start a message in your agent session for this project:");
+        println!("  Codex:       $skillstencil-setup Help me set up my project rules.");
+        println!("  Claude Code: /skillstencil-setup Help me set up my project rules.");
     }
     Ok(0)
 }

@@ -18,6 +18,8 @@ Il vous faut Rust 1.85 ou une version ultérieure, ainsi que Cargo. Installez l�
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
+**Vous utilisez déjà Codex ou Claude Code ?** [Configurez SkillStencil depuis la conversation](docs/use-with-your-model.md). Dans votre projet, lancez `skillstencil connect` pour prévisualiser, puis `skillstencil connect --apply` pour ajouter la compétence déclenchée manuellement. Vous pouvez aussi suivre la méthode sans agent ci-dessous.
+
 Dans votre terminal, placez-vous **dans le dossier de votre projet**. Si vous avez déjà des fichiers de règles ou de compétences, partez d’une branche Git sans modification non commitée pour mieux repérer les changements.
 
 1. Lancez `skillstencil init --apply` pour créer les fichiers de départ. Ajoutez dans `.skillstencil/rules.md` une règle que les deux agents devront suivre.

@@ -18,6 +18,8 @@ Rust 1.85 이상과 Cargo가 필요합니다. 아래 명령으로 GitHub에서 �
 cargo install --git https://github.com/torisKR/skillstencil --locked
 ```
 
+**이미 Codex나 Claude Code를 쓰나요?** [채팅에서 SkillStencil 설정하기](docs/use-with-your-model.md). 프로젝트에서 `skillstencil connect`로 미리 본 뒤 `skillstencil connect --apply`로 직접 호출하는 온보딩 스킬을 추가하세요. 터미널만 쓰려면 아래 단계를 따르면 됩니다.
+
 터미널에서 **내 프로젝트 폴더**를 여세요. 이미 에이전트 규칙이나 스킬 파일이 있다면 변경을 확인하기 쉽도록 깨끗한 Git 브랜치에서 시작하세요.
 
 1. `skillstencil init --apply`로 편집할 예제 파일을 만드세요. `.skillstencil/rules.md`에 두 에이전트가 함께 지킬 규칙을 한 줄 적어 보세요.
