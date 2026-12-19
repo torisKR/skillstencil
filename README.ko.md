@@ -23,7 +23,15 @@ skillstencil
 다음에도 같은 명령어를 쓰세요. 규칙을 한 줄 더 적거나, 규칙 입력란에서 Enter를 눌러 기존 규칙만 동기화할 수 있습니다. 같은 줄은 중복 추가하지 않으며 새 프로젝트에 예제 스킬을 설치하지 않습니다. 관리 영역 밖의 기존 메모는 보존합니다.
 
 <details>
-<summary>아직 설치하지 않았다면: Rust 1.85 이상과 Cargo로 한 번만 설치</summary>
+<summary>아직 설치하지 않았다면: 설치 방법 한 가지 선택</summary>
+
+Apple Silicon Mac에서 Homebrew를 쓴다면 [안정 버전](https://github.com/torisKR/homebrew-skillstencil)을 설치하세요. 소스로 빌드하는 방식이며 Apple Silicon macOS 15에서 설치를 확인했습니다. Intel Mac 설치는 아직 검증하지 않았습니다.
+
+```sh
+brew install toriskr/skillstencil/skillstencil
+```
+
+또는 Rust 1.85 이상과 Cargo로 이 저장소의 현재 버전을 설치하세요.
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
@@ -36,6 +44,19 @@ cargo install --git https://github.com/torisKR/skillstencil --locked
 [임시 폴더에서 체험하기](#90초-체험) · [포크할 출시 점검표](examples/mobile-release/.skillstencil) · [기존 파일 처리](#이미-파일이-있는-프로젝트라면)
 
 ## 90초 체험
+
+macOS나 Linux에서 저장소를 내려받았다면 전역 설치 없이 같은 화면을 체험할 수 있습니다. Rust 1.85 이상과 Cargo가 필요합니다. 저장소 루트에서 터미널을 열고 실행하세요.
+
+```sh
+sh examples/try-wizard.sh
+```
+
+`PR에 실행한 테스트를 적어 주세요.`를 입력하고 Enter를 누르세요. 마지막 `[y/N]`에서 Enter만 누르면 취소되고 임시 프로젝트는 빈 폴더로 남습니다. 파일을 보고 싶다면 그 자리에서 `y`를 입력하세요. 규칙 한 줄이 `.skillstencil/rules.md`, `AGENTS.md`, `CLAUDE.md`에 들어갑니다. `.tsv` 파일 두 개는 스킬 목록을 관리하는 용도라 이 체험에서는 편집할 필요가 없습니다.
+
+터미널에 표시된 임시 프로젝트 경로에서 결과를 확인할 수 있습니다. 빌드 파일도 저장소가 아닌 같은 임시 디렉터리의 별도 폴더에 생성됩니다. 계정이나 API 키는 필요 없고 모델도 호출하지 않습니다.
+
+<details>
+<summary>선택: 스크립트·CI용 개별 명령어 체험</summary>
 
 Rust 1.85 이상과 Cargo가 필요합니다. 이 저장소를 내려받은 뒤 macOS 또는 Linux 셸에서 저장소 루트를 열고 실행하세요. 생성 대상은 현재 작업 폴더가 아닌 새 임시 폴더입니다.
 
@@ -75,6 +96,8 @@ Drift: 2 file(s). Run sync to preview.
 cargo install --path . --locked
 skillstencil --help
 ```
+
+</details>
 
 ## 어떤 파일을 수정하나요?
 

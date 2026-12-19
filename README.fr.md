@@ -23,7 +23,15 @@ Saisissez une règle en une phrase, par exemple « Indiquer les tests exécutés
 Relancez la même commande pour ajouter une règle. Si des règles existent déjà, appuyez sur Entrée à la première question pour les synchroniser. Aucun exemple de compétence n’est ajouté à un projet neuf. Les instructions manuscrites hors des blocs gérés sont conservées.
 
 <details>
-<summary>Pas encore installé ? Installation unique avec Rust 1.85 ou ultérieur et Cargo</summary>
+<summary>Pas encore installé ? Choisissez une seule méthode</summary>
+
+Sur un Mac Apple Silicon équipé de Homebrew, installez la [version stable](https://github.com/torisKR/homebrew-skillstencil). La formule compile le code source. L’installation a été vérifiée sur macOS 15 avec Apple Silicon, mais pas sur Mac Intel.
+
+```sh
+brew install toriskr/skillstencil/skillstencil
+```
+
+Vous pouvez aussi installer la version actuelle du dépôt avec Rust 1.85 ou ultérieur et Cargo :
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
@@ -34,6 +42,19 @@ cargo install --git https://github.com/torisKR/skillstencil --locked
 Facultatif : [ajouter une compétence à invoquer manuellement dans votre agent](docs/use-with-your-model.md). Les sous-commandes ci-dessous restent disponibles pour les scripts et la CI. Sans argument, si l’entrée ou la sortie est redirigée, seule l’aide est affichée.
 
 ## Essayer en 90 secondes
+
+Sur macOS ou Linux, essayez le même assistant depuis une copie de ce dépôt, sans installation globale. Rust 1.85 ou ultérieur et Cargo sont nécessaires. Dans un terminal, à la racine du dépôt, lancez :
+
+```sh
+sh examples/try-wizard.sh
+```
+
+Saisissez `Indiquer les tests exécutés dans chaque PR.`, puis appuyez sur Entrée. À la question finale `[y/N]`, appuyez de nouveau sur Entrée pour annuler : le projet temporaire reste vide. Pour voir les fichiers, répondez plutôt `y`. Votre règle figurera dans `.skillstencil/rules.md`, `AGENTS.md` et `CLAUDE.md`. Les deux fichiers `.tsv` servent au suivi des compétences ; inutile de les modifier pour cet essai.
+
+Le terminal affiche le chemin du projet temporaire pour que vous puissiez le consulter ensuite. Cargo place les fichiers de compilation à côté du projet, dans le même dossier temporaire, et non dans la copie du dépôt. Aucun compte, aucune clé API et aucun appel à un modèle ne sont nécessaires.
+
+<details>
+<summary>Facultatif : essayer les différentes commandes pour les scripts et la CI</summary>
 
 Il vous faut Rust 1.85 ou une version ultérieure, ainsi que Cargo. Clonez ou téléchargez ce dépôt. Ouvrez un terminal macOS ou Linux à la racine du dépôt et lancez ces commandes. La démo écrit dans un nouveau répertoire temporaire, pas dans votre copie du dépôt.
 
@@ -76,6 +97,8 @@ skillstencil --help
 ```
 
 L’installation se fait depuis les sources locales, pas depuis crates.io. Si votre terminal ne trouve pas `skillstencil`, ajoutez le répertoire bin de Cargo au PATH ou lancez directement le binaire compilé plus haut.
+
+</details>
 
 ## Sources et fichiers générés
 

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -15,11 +16,12 @@ BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstenc
 
 
 class Terminal:
-    def __init__(self, root):
+    def __init__(self, root, command=None, env=None):
         self.master, slave = pty.openpty()
         self.output = b""
         try:
-            self.child = subprocess.Popen([BIN], cwd=root, stdin=slave, stdout=slave, stderr=slave)
+            self.child = subprocess.Popen(command or [BIN], cwd=root, env=env,
+                                          stdin=slave, stdout=slave, stderr=slave)
         finally:
             os.close(slave)
 
@@ -32,8 +34,8 @@ class Terminal:
         self.child.wait()
         os.close(self.master)
 
-    def until(self, marker):
-        deadline = time.monotonic() + 5
+    def until(self, marker, timeout=5):
+        deadline = time.monotonic() + timeout
         while marker.encode() not in self.output:
             wait = max(0.0, deadline - time.monotonic())
             if not select.select([self.master], [], [], wait)[0]:
@@ -90,6 +92,8 @@ class Wizard(unittest.TestCase):
                 self.preview(t, "테스트 결과를 적어 주세요.")
                 self.assertIn("+- 테스트 결과를 적어 주세요.".encode(), t.output)
                 self.assertIn(b"create  CLAUDE.md", t.output)
+                self.assertIn(b".skillstencil/rules.md (source) -> AGENTS.md (Codex)", t.output)
+                self.assertIn(b"no skills are installed by this first step", t.output)
                 self.assertEqual(snapshot(self.root), {})
                 if cancel is None:
                     t.child.send_signal(signal.SIGINT)
@@ -116,7 +120,8 @@ class Wizard(unittest.TestCase):
             self.assertEqual(snapshot(self.root), before)
             self.assertEqual(t.output.count(("+- " + rule).encode()), 3)
             t.send("YES\n")
-            t.until("Applied 5 file change(s)")
+            t.until("To add another rule, reopen the wizard")
+            self.assertIn(b"Applied 5 file change(s)", t.output)
             t.exit()
         self.assertTrue((self.root / "AGENTS.md").read_bytes().startswith(b"My own notes\r\n"))
         self.assertFalse((self.root / ".agents").exists())
@@ -140,6 +145,7 @@ class Wizard(unittest.TestCase):
         with Terminal(self.root) as t:
             self.preview(t, rule)
             self.assertIn(b".agents/skills/review-patch/SKILL.md", t.output)
+            self.assertNotIn(b"no skills are installed by this first step", t.output)
             t.send("y\n")
             t.until("Applied ")
             t.exit()
@@ -194,6 +200,41 @@ class Wizard(unittest.TestCase):
                     t.exit(2)
                     self.assertNotIn(b"[y/N]", t.output)
                 self.assertEqual(snapshot(self.root), before)
+
+    @unittest.skipUnless(shutil.which("cargo"), "source demonstration needs Cargo")
+    def test_source_demo_uses_disposable_project_and_real_consent(self):
+        script = Path(__file__).resolve().parents[1] / "examples" / "try-wizard.sh"
+        self.put("AGENTS.md", "Existing project notes.\n")
+        caller = snapshot(self.root)
+        rule = "재현 절차를 PR에 적어 주세요."
+        for confirm in (False, True):
+            with self.subTest(confirm=confirm), tempfile.TemporaryDirectory(prefix="demo test ") as tmp:
+                env = dict(os.environ, TMPDIR=tmp, CARGO_TARGET_DIR="relative-build")
+                cmd = ["sh", str(script)]
+                # Redirection is not consent, even when the input contains a literal yes.
+                piped = subprocess.run(cmd, cwd=self.root, env=env, input=b"demo\nyes\n",
+                                       capture_output=True, timeout=10)
+                self.assertEqual(piped.returncode, 2)
+                self.assertEqual(list(Path(tmp).iterdir()), [])
+                with Terminal(self.root, cmd, env) as t:
+                    t.until("Rule (one line", timeout=90)  # fresh offline release build
+                    demo, = Path(tmp).glob("skillstencil-demo.*/project")
+                    self.assertIn(os.fsencode(demo.resolve()), t.output)
+                    t.send(rule + "\n")
+                    t.until("[y/N]")
+                    self.assertEqual(snapshot(demo), {})
+                    t.send("y\n" if confirm else "\n")
+                    t.until("To add another rule" if confirm else "Cancelled.")
+                    t.exit()
+                if confirm:
+                    files = {str(p.relative_to(demo)) for p in demo.rglob("*") if p.is_file()}
+                    self.assertEqual(files, {".skillstencil/rules.md", ".skillstencil/skills.tsv",
+                                             ".skillstencil/generated.tsv", "AGENTS.md", "CLAUDE.md"})
+                    for rel in (".skillstencil/rules.md", "AGENTS.md", "CLAUDE.md"):
+                        self.assertIn(rule, (demo / rel).read_text(encoding="utf-8"))
+                else:
+                    self.assertEqual(snapshot(demo), {})
+                self.assertEqual(snapshot(self.root), caller)
 
     def test_piped_input_does_not_launch_wizard(self):
         result = subprocess.run([BIN], input=b"Rule.\ny\n", cwd=self.root, capture_output=True)
