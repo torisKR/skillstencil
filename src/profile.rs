@@ -9,14 +9,15 @@ pub(crate) const RULES: &str = ".skillstencil/rules.md";
 pub(crate) const MANIFEST: &str = ".skillstencil/skills.tsv";
 const INDEX: &str = ".skillstencil/generated.tsv";
 const INDEX_HEADER: &str = "# SkillStencil inventory v1; managed, one emitted name per line.\n";
+const SAMPLE_BODY: &str = ".skillstencil/skills/review-patch.md";
 const SAMPLE: &[(&str,&str)] = &[
     (RULES,"# Working agreements\n\n- Keep behavior changes small and explain how to verify them.\n- Treat examples as public: use fictional data, never credentials.\n"),
     (MANIFEST,"# id<TAB>description; only explicitly listed skills are rendered.\nreview-patch\tReview a proposed patch for behavior changes and missing tests.\n"),
-    (".skillstencil/skills/review-patch.md","# Review a patch\n\n1. Identify the change the author intends.\n2. Compare the changed behavior with the tests.\n3. Report concrete gaps, then list what remains unverified.\n")
+    (SAMPLE_BODY,"# Review a patch\n\n1. Identify the change the author intends.\n2. Compare the changed behavior with the tests.\n3. Report concrete gaps, then list what remains unverified.\n")
 ];
 
 pub fn init(root: &Path) -> Result<Vec<Target>, String> {
-    SAMPLE
+    let plan: Vec<Target> = SAMPLE
         .iter()
         .map(|(key, sample)| {
             let old = fs_guard::read(root, key)?;
@@ -27,7 +28,141 @@ pub fn init(root: &Path) -> Result<Vec<Target>, String> {
                 new,
             })
         })
-        .collect()
+        .collect::<Result<_, String>>()?;
+    if let Some(missing) = plan
+        .iter()
+        .find(|t| t.old.is_none() && (t.path == RULES || t.path == MANIFEST))
+    {
+        if has_managed_profile(root)? {
+            return Err(restore(&missing.path));
+        }
+    }
+    // A generated sample can also have a customized source. Never assume that
+    // a file previously rendered for this ID still contained the starter text.
+    if plan
+        .iter()
+        .any(|t| t.path == SAMPLE_BODY && t.old.is_none())
+    {
+        if fs_guard::read(root, INDEX)?
+            .is_some_and(|text| text.lines().any(|id| id == "review-patch"))
+        {
+            return Err(restore(SAMPLE_BODY));
+        }
+        for adapter in ADAPTERS {
+            let path = format!("{}/review-patch/SKILL.md", adapter.skills);
+            if fs_guard::read(root, &path)?
+                .is_some_and(|s| s.contains("<!-- skillstencil:skill:v1 "))
+            {
+                return Err(restore(SAMPLE_BODY));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+fn restore(path: &str) -> String {
+    format!("{path}: missing from an existing profile. Restore the original from version control or a backup, then preview skillstencil sync in the project folder.")
+}
+
+// Match the wizard's orphan-source guard. Handwritten files alone are not
+// evidence of a managed profile, so they must not prevent first-time setup.
+pub(crate) fn has_managed_profile(root: &Path) -> Result<bool, String> {
+    if fs_guard::read(root, INDEX)?.is_some() {
+        return Ok(true);
+    }
+    for adapter in ADAPTERS {
+        if fs_guard::read(root, adapter.rules)?.is_some_and(|s| s.contains("<!-- skillstencil:")) {
+            return Ok(true);
+        }
+    }
+    has_skill_only_profile(root)
+}
+
+// An incomplete checkout may retain only a rendered skill, without root
+// rules or the inventory. Inspect fixed adapter directories, direct eligible
+// IDs and a fixed-size suffix only; never recurse or load whole skill bodies.
+// As with the other I/O, these filesystem checks assume a trusted, idle tree.
+fn has_skill_only_profile(root: &Path) -> Result<bool, String> {
+    let mut considered = 0;
+    for adapter in ADAPTERS {
+        let mut dir = root.to_path_buf();
+        let mut usable = true;
+        for part in Path::new(adapter.skills).components() {
+            dir.push(part);
+            if !plain_dir(&dir)? {
+                usable = false;
+                break;
+            }
+        }
+        if !usable {
+            continue;
+        }
+        for item in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", adapter.skills))? {
+            considered += 1;
+            if considered > 1024 {
+                return Err("Too many project skill entries to check for missing sources. Review the existing skill folders and restore the original .skillstencil profile before initializing.".into());
+            }
+            let item = item.map_err(|e| e.to_string())?;
+            if !item.file_name().to_str().is_some_and(id_ok) || !plain_dir(&item.path())? {
+                continue;
+            }
+            if managed_skill_trailer(&item.path().join("SKILL.md"))? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn plain_dir(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(md) => Ok(md.is_dir() && !fs_guard::linked(&md)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{path:?}: {e}")),
+    }
+}
+
+fn managed_skill_trailer(path: &Path) -> Result<bool, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const PREFIX: &[u8] = b"<!-- skillstencil:skill:v1 ";
+    // prefix, sixteen lowercase hex digits, space/dashes/angle, and LF or CRLF
+    const MAX: usize = 1 + PREFIX.len() + 16 + b" -->\r\n".len();
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{path:?}: {e}")),
+    };
+    if !md.is_file() || fs_guard::linked(&md) || md.len() < (MAX - 2) as u64 {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if md.nlink() != 1 {
+            return Ok(false);
+        }
+    }
+    let amount = md.len().min(MAX as u64) as usize;
+    let mut tail = [0; MAX];
+    let mut file = fs::File::open(path).map_err(|e| format!("{path:?}: {e}"))?;
+    file.seek(SeekFrom::End(-(amount as i64)))
+        .and_then(|_| file.read_exact(&mut tail[..amount]))
+        .map_err(|e| format!("{path:?}: {e}"))?;
+    let tail = &tail[..amount];
+    let Some(end) = tail
+        .strip_suffix(b" -->\r\n")
+        .or_else(|| tail.strip_suffix(b" -->\n"))
+    else {
+        return Ok(false);
+    };
+    let line = end.rsplit(|c| *c == b'\n').next().unwrap_or_default();
+    let Some(hex) = line.strip_prefix(PREFIX) else {
+        return Ok(false);
+    };
+    Ok(hex.len() == 16
+        && hex
+            .iter()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)))
 }
 
 fn id_ok(s: &str) -> bool {
@@ -45,14 +180,10 @@ fn id_ok(s: &str) -> bool {
         && !s.contains("--")
 }
 
-fn required(root: &Path, path: &str) -> Result<String, String> {
-    fs_guard::read(root, path)?
-        .map(|s| s.replace("\r\n", "\n"))
-        .ok_or_else(|| format!("{path}: missing; start with init --apply or restore it"))
-}
-
 fn source(root: &Path, path: &str) -> Result<String, String> {
-    let s = required(root, path)?;
+    let s = fs_guard::read(root, path)?
+        .ok_or_else(|| format!("{path}: listed in {MANIFEST}, but its skill body is missing. For a new skill, create that file; otherwise restore its original content before syncing."))?
+        .replace("\r\n", "\n");
     validate_source(path, &s)?;
     Ok(s)
 }
@@ -129,8 +260,17 @@ where
 }
 
 pub fn sync(root: &Path) -> Result<Vec<Target>, String> {
-    let body = required(root, RULES)?;
-    sync_sources(root, &body, &required(root, MANIFEST)?)
+    let rules = fs_guard::read(root, RULES)?;
+    let manifest = fs_guard::read(root, MANIFEST)?;
+    match (rules, manifest) {
+        (Some(body), Some(manifest)) => {
+            sync_sources(root, &body.replace("\r\n", "\n"), &manifest.replace("\r\n", "\n"))
+        }
+        (Some(_), None) => Err(restore(MANIFEST)),
+        (None, Some(_)) => Err(restore(RULES)),
+        (None, None) if has_managed_profile(root)? => Err(restore(&format!("{RULES} and {MANIFEST}"))),
+        (None, None) => Err(format!("No shared profile found ({RULES} and {MANIFEST} are missing). In a new project folder, run skillstencil to enter your first rule or skillstencil init to preview starter files. For an existing setup, restore its sources.")),
+    }
 }
 
 /// Render in memory, including when the editable sources have not been saved yet.

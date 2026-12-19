@@ -30,9 +30,40 @@ fn check_entries(dir: &Path, allowed: &[&str], context: &str) -> Result<(), Stri
     Ok(())
 }
 
+fn bundled_skills(template: &str) -> Result<(String, String), String> {
+    let codex = template.replace("\r\n", "\n");
+    let (header, body) = codex
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+        .filter(|(header, _)| !header.is_empty() && !header.contains("disable-model-invocation:"))
+        .ok_or("invalid bundled onboarding skill header; nothing written")?;
+    let claude = format!("---\n{header}\ndisable-model-invocation: true\n---\n{body}");
+    Ok((codex, claude))
+}
+
 /// Do not resolve a caller-provided symlink alias (including an ancestor) into
 /// an unintended project. The CLI still assumes a trusted, idle working tree.
 pub fn check_root(requested: &Path) -> Result<(), String> {
+    // A join onto a Windows verbatim working path can fold away "..".
+    // Inspect the requested spelling before performing any join.
+    if requested
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return Err("choose a direct project path without ..".into());
+    }
+    #[cfg(windows)]
+    if let Some(Component::Prefix(prefix)) = requested.components().next() {
+        use std::os::windows::ffi::OsStrExt;
+        if prefix.kind().is_verbatim()
+            && requested
+                .as_os_str()
+                .encode_wide()
+                .any(|c| c == u16::from(b'/'))
+        {
+            return Err("choose a Windows verbatim project path with backslashes only".into());
+        }
+    }
     let absolute = if requested.is_absolute() {
         requested.to_path_buf()
     } else {
@@ -90,10 +121,10 @@ pub fn connect(root: &Path) -> Result<Vec<Target>, String> {
     check_entries(codex_meta.parent().unwrap(), &["openai.yaml"], CODEX_META)?;
     check_entries(claude.parent().unwrap(), &["SKILL.md"], CLAUDE)?;
 
-    let claude_skill = SKILL.replacen("\n---\n", "\ndisable-model-invocation: true\n---\n", 1);
+    let (codex_skill, claude_skill) = bundled_skills(SKILL)?;
     // Publish Codex's explicit-only policy before its Markdown in case an I/O
     // error interrupts apply. The Claude skill carries the policy inline.
-    [(CODEX_META, CODEX_POLICY), (CODEX, SKILL), (CLAUDE, &claude_skill)]
+    [(CODEX_META, CODEX_POLICY), (CODEX, &codex_skill), (CLAUDE, &claude_skill)]
         .into_iter()
         .map(|(path, bundled)| {
             let old = fs_guard::read(root, path)?;
@@ -106,4 +137,30 @@ pub fn connect(root: &Path) -> Result<Vec<Target>, String> {
             Ok(Target { path: path.into(), old, new })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bundled_skills;
+
+    #[test]
+    fn bundled_crlf_and_lf_skills_have_the_same_explicit_only_policy() {
+        let template = "---\nname: skillstencil-setup\ndescription: Set up local project rules.\n---\n\nInstructions.\n";
+        let lf = bundled_skills(template).unwrap();
+        let crlf = bundled_skills(&template.replace('\n', "\r\n")).unwrap();
+        assert_eq!(lf, crlf);
+        assert_eq!(lf.0, template);
+        assert!(lf.1.starts_with("---\nname: skillstencil-setup\ndescription: Set up local project rules.\ndisable-model-invocation: true\n---\n"));
+    }
+
+    #[test]
+    fn malformed_or_conflicting_bundled_frontmatter_is_not_installed() {
+        for template in [
+            "No header.\n---\n",
+            "---\nname: missing-closing-delimiter\n",
+            "---\nname: duplicate-policy\ndisable-model-invocation: false\n---\n",
+        ] {
+            assert!(bundled_skills(template).is_err());
+        }
+    }
 }

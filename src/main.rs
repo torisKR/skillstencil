@@ -1,4 +1,5 @@
 mod adapters;
+mod doctor;
 mod fs_guard;
 mod onboarding;
 mod profile;
@@ -131,6 +132,10 @@ fn run() -> Result<u8, String> {
         "init" => profile::init(&root)?,
         _ => profile::sync(&root)?,
     };
+    if command == "doctor" {
+        // The status remains a drift check; advisory compatibility notes are not failures.
+        let _ = doctor::codex_notes(&root, &plan, &mut io::stderr().lock());
+    }
     let mut changes = 0;
     for t in &plan {
         if t.old.as_deref() == Some(t.new.as_str()) {

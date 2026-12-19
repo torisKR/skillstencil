@@ -4,6 +4,16 @@ const BEGIN: &str = "<!-- skillstencil:rules:v1 ";
 const END: &str = "<!-- skillstencil:end -->";
 const STAMP: &str = "<!-- skillstencil:skill:v1 ";
 
+/// Byte offsets in a validated rendered AGENTS.md (including any CRLF).
+pub(crate) fn rules_block_bounds(rendered: &str) -> Option<(usize, usize)> {
+    let (before, block) = rendered.split_once(BEGIN)?;
+    let (until_end, _) = block.split_once(END)?;
+    Some((
+        before.len(),
+        before.len() + BEGIN.len() + until_end.len() + END.len(),
+    ))
+}
+
 // FNV-1a detects ordinary manual edits. It authenticates neither content nor author.
 fn checksum(text: &str) -> String {
     let hash = text.bytes().fold(0xcbf29ce484222325_u64, |n, b| {
