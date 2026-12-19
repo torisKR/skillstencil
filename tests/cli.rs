@@ -510,14 +510,64 @@ fn connect_rejects_root_alias_even_if_only_ancestor_is_linked() {
 fn connect_rejects_parent_traversal_in_project_selection() {
     let r = Repo::new();
     fs::create_dir(r.0.join("another")).unwrap();
+    // Build literal OS arguments. PathBuf::join can normalize a Windows
+    // verbatim base and erase the traversal before the CLI receives it.
+    let sep = std::path::MAIN_SEPARATOR;
+    let relative = std::ffi::OsString::from(format!("another{sep}.."));
+    let mut absolute = r.0.as_os_str().to_owned();
+    absolute.push(format!("{sep}another{sep}.."));
+    for raw in [relative, absolute] {
+        assert!(std::path::Path::new(&raw)
+            .components()
+            .any(|part| part == std::path::Component::ParentDir));
+        let out = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+            .current_dir(&r.0)
+            .args(["connect", "--apply", "--root"])
+            .arg(raw)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("without .."));
+        assert!(!r.exists(CODEX_ONBOARD));
+        assert!(!r.exists(CODEX_POLICY));
+        assert!(!r.exists(CLAUDE_ONBOARD));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn connect_rejects_mixed_separators_in_a_verbatim_root() {
+    let r = Repo::new();
+    let mut ambiguous = r.0.as_os_str().to_owned();
+    ambiguous.push("/another/..");
     let out = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
         .args(["connect", "--apply", "--root"])
-        .arg(r.0.join("another/.."))
+        .arg(ambiguous)
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("without .."));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("backslashes only"));
     assert!(!r.exists(CODEX_ONBOARD));
+    assert!(!r.exists(CODEX_POLICY));
+    assert!(!r.exists(CLAUDE_ONBOARD));
+}
+
+#[test]
+fn connect_preserves_legitimate_crlf_install_and_refuses_missing_manual_policy() {
+    let r = Repo::new();
+    r.cli("connect", true, 0);
+    for path in [CODEX_POLICY, CODEX_ONBOARD, CLAUDE_ONBOARD] {
+        r.put(path, &r.get(path).replace('\n', "\r\n"));
+    }
+    let safe = r.get(CLAUDE_ONBOARD);
+    let output = r.cli("connect", true, 0);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Applied 0"));
+    assert_eq!(r.get(CLAUDE_ONBOARD), safe);
+    let missing = safe.replace("disable-model-invocation: true\r\n", "");
+    r.put(CLAUDE_ONBOARD, &missing);
+    let output = r.cli("connect", true, 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains(CLAUDE_ONBOARD));
+    assert_eq!(r.get(CLAUDE_ONBOARD), missing);
 }
 
 const LEGACY_CLAUDE_ONBOARD: &str = ".claude/commands/skillstencil-setup.md";

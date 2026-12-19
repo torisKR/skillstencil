@@ -1,0 +1,232 @@
+//! Black-box checks for new projects and recovery from missing editable sources.
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+const RULES: &str = ".skillstencil/rules.md";
+const CATALOG: &str = ".skillstencil/skills.tsv";
+const SKILL: &str = ".skillstencil/skills/review-patch.md";
+const TREE: &[&str] = &["AGENTS.md", "CLAUDE.md"];
+static ID: AtomicUsize = AtomicUsize::new(0);
+
+struct Repo(PathBuf);
+
+impl Repo {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "skillstencil-recovery-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn run(&self, args: &[&str], code: i32) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+            .args(args)
+            .arg("--root")
+            .arg(&self.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+        String::from_utf8(if code == 2 { out.stderr } else { out.stdout }).unwrap()
+    }
+    fn managed() -> Self {
+        let r = Self::new();
+        r.run(&["init", "--apply"], 0);
+        fs::write(r.0.join(RULES), "Keep the team's release rule.\n").unwrap();
+        fs::write(r.0.join(SKILL), "Check this team's special case.\n").unwrap();
+        r.run(&["sync", "--apply"], 0);
+        r
+    }
+}
+impl Drop for Repo {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+// Include directory creation and every byte, not just the missing path.
+fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut entries = BTreeMap::new();
+    for entry in fs::read_dir(root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            entries.insert(path.clone(), None);
+            entries.extend(snapshot(&path));
+        } else {
+            entries.insert(path.clone(), Some(fs::read(path).unwrap()));
+        }
+    }
+    entries
+}
+
+#[test]
+fn new_project_suggests_read_only_onboarding_without_adopting_handwritten_files() {
+    let r = Repo::new();
+    for name in TREE {
+        fs::write(r.0.join(name), "Handwritten team rules.\r\n").unwrap();
+    }
+    let before = snapshot(&r.0);
+    for cmd in ["doctor", "sync"] {
+        let msg = r.run(&[cmd], 2);
+        assert!(msg.contains("new project") && msg.contains("preview starter files"));
+        assert!(!msg.contains("--apply"));
+    }
+    r.run(&["init"], 0);
+    assert_eq!(snapshot(&r.0), before);
+    r.run(&["init", "--apply"], 0);
+    r.run(&["sync", "--apply"], 0);
+    r.run(&["doctor"], 0);
+    for name in TREE {
+        assert!(fs::read(r.0.join(name))
+            .unwrap()
+            .starts_with(b"Handwritten team rules.\r\n"));
+    }
+}
+
+#[test]
+fn missing_primary_source_never_becomes_a_starter_in_a_synced_project() {
+    for file in [RULES, CATALOG] {
+        let r = Repo::managed();
+        let original = fs::read(r.0.join(file)).unwrap();
+        fs::remove_file(r.0.join(file)).unwrap();
+        let before = snapshot(&r.0);
+        for args in [
+            &["doctor"][..],
+            &["sync"],
+            &["sync", "--apply"],
+            &["init"],
+            &["init", "--apply"],
+        ] {
+            let msg = r.run(args, 2);
+            assert!(msg.contains(file) && msg.contains("Restore") && !msg.contains("--apply"));
+            assert_eq!(snapshot(&r.0), before);
+        }
+        fs::write(r.0.join(file), original).unwrap();
+        r.run(&["doctor"], 0);
+    }
+}
+
+#[test]
+fn checked_in_markers_without_sources_and_inventory_still_require_recovery() {
+    let r = Repo::managed();
+    fs::remove_dir_all(r.0.join(".skillstencil")).unwrap();
+    fs::remove_file(r.0.join("AGENTS.md")).unwrap(); // Only Claude's rules remain.
+    let before = snapshot(&r.0);
+    for args in [&["doctor"][..], &["init", "--apply"]] {
+        let msg = r.run(args, 2);
+        assert!(msg.contains("Restore") && !msg.contains("new project"));
+    }
+    assert_eq!(snapshot(&r.0), before);
+}
+
+#[test]
+fn missing_customized_sample_requires_recovery_even_with_only_inventory_or_only_copy() {
+    for remaining in ["inventory", "copy"] {
+        let r = Repo::managed();
+        fs::remove_file(r.0.join(SKILL)).unwrap();
+        if remaining == "inventory" {
+            for dir in [".agents", ".claude"] {
+                fs::remove_dir_all(r.0.join(dir)).unwrap();
+            }
+        } else {
+            fs::remove_file(r.0.join(".skillstencil/generated.tsv")).unwrap();
+            fs::remove_dir_all(r.0.join(".agents")).unwrap();
+        }
+        let before = snapshot(&r.0);
+        let msg = r.run(&["init", "--apply"], 2);
+        assert!(msg.contains(SKILL) && msg.contains("Restore"));
+        assert_eq!(snapshot(&r.0), before);
+    }
+}
+
+#[test]
+fn missing_new_catalog_skill_names_the_exact_file_without_suggesting_starters() {
+    let r = Repo::managed();
+    fs::write(
+        r.0.join(CATALOG),
+        "review-patch\tReview a patch.\nmobile-qa\tReview mobile behavior.\n",
+    )
+    .unwrap();
+    let before = snapshot(&r.0);
+    let msg = r.run(&["sync", "--apply"], 2);
+    assert!(msg.contains(".skillstencil/skills/mobile-qa.md") && msg.contains(CATALOG));
+    assert!(msg.contains("new skill") && !msg.contains("init --apply"));
+    assert_eq!(snapshot(&r.0), before);
+}
+
+#[test]
+fn filling_a_never_synced_starter_preserves_the_existing_source() {
+    let r = Repo::new();
+    fs::create_dir(r.0.join(".skillstencil")).unwrap();
+    fs::write(r.0.join(RULES), "Keep our own rule.\n").unwrap();
+    r.run(&["init", "--apply"], 0);
+    assert_eq!(fs::read(r.0.join(RULES)).unwrap(), b"Keep our own rule.\n");
+    r.run(&["sync", "--apply"], 0);
+    r.run(&["doctor"], 0);
+}
+
+#[test]
+fn only_a_custom_emitted_skill_requires_source_recovery_lf_or_crlf() {
+    let seed = Repo::new();
+    fs::create_dir_all(seed.0.join(".skillstencil/skills")).unwrap();
+    fs::write(seed.0.join(RULES), "Keep our own checklist.\n").unwrap();
+    fs::write(seed.0.join(CATALOG), "mobile-qa\tReview a mobile change.\n").unwrap();
+    fs::write(
+        seed.0.join(".skillstencil/skills/mobile-qa.md"),
+        "Test offline mode.\n",
+    )
+    .unwrap();
+    seed.run(&["sync", "--apply"], 0);
+    for adapter in [".agents", ".claude"] {
+        for crlf in [false, true] {
+            let r = Repo::new();
+            let key = format!("{adapter}/skills/mobile-qa/SKILL.md");
+            let body = fs::read_to_string(seed.0.join(&key)).unwrap();
+            let target = r.0.join(key);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(
+                target,
+                if crlf {
+                    body.replace('\n', "\r\n")
+                } else {
+                    body
+                },
+            )
+            .unwrap();
+            let before = snapshot(&r.0);
+            for cmd in [
+                &["doctor"][..],
+                &["init"],
+                &["init", "--apply"],
+                &["sync", "--apply"],
+            ] {
+                let msg = r.run(cmd, 2);
+                assert!(msg.contains("Restore") && !msg.contains("new project"));
+                assert_eq!(snapshot(&r.0), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn unrelated_non_utf8_and_marker_examples_do_not_prevent_fresh_setup() {
+    let r = Repo::new();
+    let dir = r.0.join(".claude/skills/handwritten");
+    fs::create_dir_all(&dir).unwrap();
+    let skill = dir.join("SKILL.md");
+    let data = b"\xff Handwritten example <!-- skillstencil:skill:v1 1234567890abcdef -->\r\n";
+    fs::write(&skill, data).unwrap();
+    let before = snapshot(&r.0);
+    r.run(&["init"], 0);
+    assert_eq!(snapshot(&r.0), before);
+    r.run(&["init", "--apply"], 0);
+    r.run(&["sync", "--apply"], 0);
+    r.run(&["doctor"], 0);
+    assert_eq!(fs::read(skill).unwrap(), data);
+}

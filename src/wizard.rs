@@ -1,5 +1,5 @@
 //! The no-argument terminal path: collect one rule, show the actual patch, confirm once.
-use crate::{adapters::ADAPTERS, diff, fs_guard, onboarding, profile, render, Target};
+use crate::{diff, fs_guard, onboarding, profile, render, Target};
 use std::{
     io::{BufRead, Read, Write},
     path::Path,
@@ -38,23 +38,10 @@ fn build(root: &Path, rule: &str) -> Result<Vec<Target>, String> {
     if old_rules.is_none() && rule.is_empty() {
         return Err("no shared rules yet; enter a rule to start".into());
     }
-    if old_rules.is_none() || old_catalog.is_none() {
-        let partial = old_rules.is_some()
-            || old_catalog.is_some()
-            || fs_guard::read(root, ".skillstencil/generated.tsv")?.is_some();
-        if partial {
-            return Err(
-                "incomplete profile; restore the missing rules or skill catalog before continuing"
-                    .into(),
-            );
-        }
-        for adapter in ADAPTERS {
-            if fs_guard::read(root, adapter.rules)?
-                .is_some_and(|s| s.contains("<!-- skillstencil:"))
-            {
-                return Err("managed instructions exist without their sources; restore .skillstencil before continuing".into());
-            }
-        }
+    if (old_rules.is_none() || old_catalog.is_none())
+        && (old_rules.is_some() || old_catalog.is_some() || profile::has_managed_profile(root)?)
+    {
+        return Err("incomplete profile; restore the original .skillstencil sources from version control or a backup before continuing".into());
     }
     if let Some(old) = &old_rules {
         profile::validate_source(profile::RULES, &old.replace("\r\n", "\n"))?;
