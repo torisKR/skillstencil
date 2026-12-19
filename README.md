@@ -23,7 +23,15 @@ At the rule prompt, type one sentence, such as `List the tests you ran.` SkillSt
 Next time, enter another rule or press Enter at the rule prompt to sync the existing ones. An identical rule isn’t added twice. A new project starts with your rule, not a demo skill. Handwritten instructions outside managed sections stay intact.
 
 <details>
-<summary>Not installed yet? Install once with Rust 1.85+ and Cargo</summary>
+<summary>Not installed yet? Choose one installation method</summary>
+
+On an Apple Silicon Mac with Homebrew, install the [stable release](https://github.com/torisKR/homebrew-skillstencil). The tap builds from source; installation has been verified on macOS 15 with Apple Silicon, not on Intel.
+
+```sh
+brew install toriskr/skillstencil/skillstencil
+```
+
+Or install the current repository version with Rust 1.85+ and Cargo:
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
@@ -36,6 +44,19 @@ Optional: [set up a manually invoked skill in your agent](docs/use-with-your-mod
 [Try it in a temporary folder](#try-it-in-90-seconds) · [Fork a release checklist](examples/mobile-release/.skillstencil) · [Existing files](#what-happens-to-existing-files)
 
 ## Try it in 90 seconds
+
+From a checkout of this repository on macOS or Linux, try the same wizard without installing anything globally. You need Rust 1.85+ and Cargo. Open a terminal at the repository root and run:
+
+```sh
+sh examples/try-wizard.sh
+```
+
+Type `List the tests you ran.` and press Enter. At `[y/N]`, press Enter again to cancel: the temporary project stays empty. To see the files instead, type `y` at that prompt. Your sentence appears in `.skillstencil/rules.md`, `AGENTS.md`, and `CLAUDE.md`. The two `.tsv` files track skills; you don’t need to edit them for this demo.
+
+The demo prints the temporary project’s path so you can inspect it afterward. Cargo builds in a sibling folder inside the same temporary directory, not in the checkout. No model is called, and no account or API key is needed.
+
+<details>
+<summary>Optional: try the separate commands used by scripts and CI</summary>
 
 You'll need Rust 1.85 or later with Cargo. Download or clone this repository. From the checkout, run the following in a macOS or Linux shell. The demo writes to a fresh temporary directory, not the checkout.
 
@@ -79,6 +100,8 @@ skillstencil --help
 ```
 
 This is a source install, not a crates.io package. If your shell can't find `skillstencil`, add Cargo's bin directory to your PATH or keep using the compiled binary from the demo.
+
+</details>
 
 ## Where the files go
 

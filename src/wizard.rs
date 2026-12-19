@@ -139,6 +139,16 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
         )?;
         diff(&mut out, t.old.as_deref().unwrap_or(""), &t.new).map_err(|e| e.to_string())?;
     }
+    if !existing {
+        show(
+            &mut out,
+            format_args!(
+                "\nYour shared rule: {rules} (source) -> AGENTS.md (Codex) and CLAUDE.md (Claude Code).\n\
+                 The two .tsv files track skills; no skills are installed by this first step.\n",
+                rules = profile::RULES
+            ),
+        )?;
+    }
     show(
         &mut out,
         format_args!("\nApply these changes to this project? [y/N] "),
@@ -161,7 +171,8 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
     show(
         &mut out,
         format_args!(
-            "Applied {} file change(s). Shared rules are ready in AGENTS.md and CLAUDE.md.\n",
+            "Applied {} file change(s). Shared rules are ready in AGENTS.md and CLAUDE.md.\n\
+             To add another rule, reopen the wizard in this project folder.\n",
             changes.len()
         ),
     )?;

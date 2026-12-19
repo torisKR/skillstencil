@@ -23,7 +23,15 @@ skillstencil
 下次仍然运行同一条命令来添加规则。如果已有规则，可在规则提示处直接按回车以同步现有规则。新项目不会安装示例技能，托管区块以外的手写指令也会保留。
 
 <details>
-<summary>尚未安装？使用 Rust 1.85 或更高版本和 Cargo 安装一次</summary>
+<summary>尚未安装？任选一种安装方式</summary>
+
+如果你在 Apple Silicon Mac 上使用 Homebrew，可以从源码安装[稳定版](https://github.com/torisKR/homebrew-skillstencil)。已在搭载 Apple Silicon 的 macOS 15 上验证安装，尚未验证 Intel Mac。
+
+```sh
+brew install toriskr/skillstencil/skillstencil
+```
+
+也可以用 Rust 1.85 或更高版本和 Cargo 安装本仓库的当前版本：
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
@@ -34,6 +42,19 @@ cargo install --git https://github.com/torisKR/skillstencil --locked
 可选：[添加在代理中手动调用的引导技能](docs/use-with-your-model.md)。脚本和 CI 仍可使用下面的子命令。无参数运行时，如果输入或输出被重定向，只会显示帮助信息。
 
 ## 90 秒上手
+
+在 macOS 或 Linux 上下载本仓库后，无需全局安装即可体验同一套交互流程。你需要 Rust 1.85 或更高版本以及 Cargo。在仓库根目录打开终端，运行：
+
+```sh
+sh examples/try-wizard.sh
+```
+
+输入 `在 PR 中列出已运行的测试。` 并按回车。在最后的 `[y/N]` 提示处直接按回车即可取消，临时项目目录会保持为空。如果想查看生成的文件，在该提示处输入 `y`。这条规则会写入 `.skillstencil/rules.md`、`AGENTS.md` 和 `CLAUDE.md`。两个 `.tsv` 文件用于记录技能，本次体验无需编辑。
+
+终端会显示临时项目的路径，退出后仍可查看。Cargo 会把构建文件放在同一临时目录下的另一个文件夹，不会放入仓库。无需账号或 API 密钥，也不会调用模型。
+
+<details>
+<summary>可选：试用脚本和 CI 使用的各条子命令</summary>
 
 需要 Rust 1.85 或更高版本以及 Cargo。克隆或下载本仓库后，在 macOS 或 Linux 的终端中进入仓库根目录，再执行以下命令。示例会将文件写入一个新的临时目录，不改动当前工作区。
 
@@ -76,6 +97,8 @@ skillstencil --help
 ```
 
 这是从本地源码安装，并非从 crates.io 安装。如果终端找不到 `skillstencil`，请将 Cargo 的 bin 目录加入 PATH，或继续直接使用示例中编译的可执行文件。
+
+</details>
 
 ## 源文件和生成位置
 

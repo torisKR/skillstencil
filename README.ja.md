@@ -25,7 +25,15 @@ skillstencil
 次回も同じコマンドでルールを追加できます。入力欄で Enter を押すと既存のルールを同期します。新規プロジェクトにはサンプルスキルを追加せず、管理ブロック外の手書きの指示も保持します。
 
 <details>
-<summary>未インストールの場合：Rust 1.85 以降と Cargo で一度だけインストール</summary>
+<summary>未インストールの場合：いずれかの方法でインストール</summary>
+
+Apple Silicon Mac で Homebrew を利用している場合は、[安定版](https://github.com/torisKR/homebrew-skillstencil)をソースからインストールできます。Apple Silicon の macOS 15 で検証済みです。Intel Mac でのインストールは未検証です。
+
+```sh
+brew install toriskr/skillstencil/skillstencil
+```
+
+または、Rust 1.85 以降と Cargo でこのリポジトリの現在のバージョンをインストールします。
 
 ```sh
 cargo install --git https://github.com/torisKR/skillstencil --locked
@@ -36,6 +44,19 @@ cargo install --git https://github.com/torisKR/skillstencil --locked
 オプション：[エージェントから手動で呼び出すスキルを追加する](docs/use-with-your-model.md)。スクリプトや CI では下記のサブコマンドを従来通り使用できます。引数なしで入力または出力をリダイレクトするとヘルプのみ表示します。
 
 ## 90 秒で試す
+
+macOS または Linux でこのリポジトリを手元に用意すれば、グローバルにインストールせずに同じ対話画面を試せます。Rust 1.85 以降と Cargo が必要です。リポジトリのルートでターミナルを開き、次のコマンドを実行してください。
+
+```sh
+sh examples/try-wizard.sh
+```
+
+`実行したテストを PR に記載する。`と入力して Enter を押します。最後の `[y/N]` で Enter だけ押すと取り消され、一時プロジェクトは空のままです。ファイルを確認したい場合は、そこで `y` を入力してください。入力したルールは `.skillstencil/rules.md`、`AGENTS.md`、`CLAUDE.md` に書き込まれます。2 つの `.tsv` ファイルはスキルの一覧用で、この体験では編集不要です。
+
+一時プロジェクトの場所はターミナルに表示され、終了後も確認できます。ビルドファイルもリポジトリではなく、同じ一時ディレクトリ内の別フォルダーに置かれます。アカウントや API キーは不要で、モデルの呼び出しもありません。
+
+<details>
+<summary>任意：スクリプトや CI で使う個別のコマンドを試す</summary>
 
 Rust 1.85 以降と Cargo が必要です。このリポジトリをクローンまたはダウンロードし、macOS または Linux のシェルでリポジトリ直下から実行します。動作確認用のファイルはリポジトリ内ではなく、新しい一時ディレクトリに生成されます。
 
@@ -78,6 +99,8 @@ skillstencil --help
 ```
 
 crates.io からではなく、手元のソースからインストールします。コマンドが見つからない場合は Cargo の bin ディレクトリを PATH に追加するか、先ほどビルドしたバイナリを直接使ってください。
+
+</details>
 
 ## 原本と生成先
 
