@@ -10,39 +10,40 @@ pub(crate) const MANIFEST: &str = ".skillstencil/skills.tsv";
 const INDEX: &str = ".skillstencil/generated.tsv";
 const INDEX_HEADER: &str = "# SkillStencil inventory v1; managed, one emitted name per line.\n";
 const SAMPLE_BODY: &str = ".skillstencil/skills/review-patch.md";
-const SAMPLE: &[(&str,&str)] = &[
-    (RULES,"# Working agreements\n\n- Keep behavior changes small and explain how to verify them.\n- Treat examples as public: use fictional data, never credentials.\n"),
-    (MANIFEST,"# id<TAB>description; only explicitly listed skills are rendered.\nreview-patch\tReview a proposed patch for behavior changes and missing tests.\n"),
-    (SAMPLE_BODY,"# Review a patch\n\n1. Identify the change the author intends.\n2. Compare the changed behavior with the tests.\n3. Report concrete gaps, then list what remains unverified.\n")
-];
+const STARTER_RULES: &str = "# Working agreements\n\n- Keep behavior changes small and explain how to verify them.\n- Treat examples as public: use fictional data, never credentials.\n";
+const STARTER_CATALOG: &str = "# id<TAB>description; only explicitly listed skills are rendered.\nreview-patch\tReview a proposed patch for behavior changes and missing tests.\n";
+const SAMPLE_TEXT: &str = "# Review a patch\n\n1. Identify the change the author intends.\n2. Compare the changed behavior with the tests.\n3. Report concrete gaps, then list what remains unverified.\n";
+
+fn starter(root: &Path, path: &str, fallback: &str) -> Result<Target, String> {
+    let old = fs_guard::read(root, path)?;
+    let new = old.as_deref().unwrap_or(fallback).to_owned();
+    Ok(Target {
+        path: path.to_owned(),
+        old,
+        new,
+    })
+}
 
 pub fn init(root: &Path) -> Result<Vec<Target>, String> {
-    let plan: Vec<Target> = SAMPLE
-        .iter()
-        .map(|(key, sample)| {
-            let old = fs_guard::read(root, key)?;
-            let new = old.as_deref().unwrap_or(sample).to_string();
-            Ok(Target {
-                path: key.to_string(),
-                old,
-                new,
-            })
-        })
-        .collect::<Result<_, String>>()?;
-    if let Some(missing) = plan
-        .iter()
-        .find(|t| t.old.is_none() && (t.path == RULES || t.path == MANIFEST))
-    {
+    let rules = starter(root, RULES, STARTER_RULES)?;
+    let catalog = starter(root, MANIFEST, STARTER_CATALOG)?;
+    let include_sample = catalog
+        .new
+        .lines()
+        .any(|row| row.starts_with("review-patch\t"));
+    let mut plan = vec![rules, catalog];
+    if let Some(missing) = plan.iter().find(|t| t.old.is_none()) {
         if has_managed_profile(root)? {
             return Err(restore(&missing.path));
         }
     }
+    if !include_sample {
+        return Ok(plan);
+    }
+    let sample = starter(root, SAMPLE_BODY, SAMPLE_TEXT)?;
     // A generated sample can also have a customized source. Never assume that
     // a file previously rendered for this ID still contained the starter text.
-    if plan
-        .iter()
-        .any(|t| t.path == SAMPLE_BODY && t.old.is_none())
-    {
+    if sample.old.is_none() {
         if fs_guard::read(root, INDEX)?
             .is_some_and(|text| text.lines().any(|id| id == "review-patch"))
         {
@@ -57,6 +58,7 @@ pub fn init(root: &Path) -> Result<Vec<Target>, String> {
             }
         }
     }
+    plan.push(sample);
     Ok(plan)
 }
 
