@@ -135,6 +135,59 @@ class Wizard(unittest.TestCase):
                 t.exit()
             self.assertEqual(snapshot(self.root), completed)
 
+    def test_override_advisory_before_consent_and_on_unchanged_rerun(self):
+        override = self.root / "AGENTS.override.md"
+        # Its contents are private and need not even be valid text.
+        original = b"OVERRIDE_MUST_NOT_BE_READ_OR_PRINTED\xff\n"
+        override.write_bytes(original)
+        before = snapshot(self.root)
+        rule = "Mention the tests you ran."
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            self.assertIn(b"AGENTS.override.md is nonempty", t.output)
+            self.assertIn(b"may take precedence", t.output)
+            self.assertNotIn(b"OVERRIDE_MUST_NOT_BE_READ_OR_PRINTED", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("\n")
+            t.until("Cancelled.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            t.send("y\n")
+            t.until("Shared rules are saved in AGENTS.md and CLAUDE.md.")
+            self.assertIn(b"Applied 5 file change(s)", t.output)
+            t.exit()
+        self.assertEqual(override.read_bytes(), original)
+        self.assertIn(rule, (self.root / "AGENTS.md").read_text())
+        self.assertIn(rule, (self.root / "CLAUDE.md").read_text())
+        completed = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.start(t, "")
+            t.until("Already up to date.")
+            self.assertIn(b"may take precedence", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            t.exit()
+        self.assertEqual(snapshot(self.root), completed)
+
+    def test_planned_budget_advisory_and_ordinary_project(self):
+        for count, expected_note in ((0, False), (32 * 1024, True)):
+            with self.subTest(prefix_bytes=count), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                # No override advisory for an empty root override.
+                self.put("AGENTS.override.md", "")
+                self.put("AGENTS.md", "p" * count + "\n")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.preview(t, "Report the result.")
+                    self.assertEqual(b"Codex note:" in t.output, expected_note)
+                    if expected_note:
+                        self.assertIn(b"starts beyond the default 32 KiB", t.output)
+                    t.send("\n")
+                    t.until("Cancelled.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), before)
+
     def test_existing_catalog_and_skill_remain_intact_and_drift_can_be_synced(self):
         self.command("init", "--apply")
         rule = "Recreate the last saved game."

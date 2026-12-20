@@ -1,5 +1,5 @@
 //! The no-argument terminal path: collect one rule, show the actual patch, confirm once.
-use crate::{diff, fs_guard, onboarding, profile, render, Target};
+use crate::{diff, doctor, fs_guard, onboarding, profile, render, Target};
 use std::{
     io::{BufRead, Read, Write},
     path::Path,
@@ -114,7 +114,10 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
         .iter()
         .filter(|t| t.old.as_ref() != Some(&t.new))
         .collect();
+    // Visibility notes are advisory, including when the files already match.
+    let show_notes = |out: &mut _| doctor::codex_notes(root, &plan, out).map_err(|e| e.to_string());
     if changes.is_empty() {
+        show_notes(&mut out)?;
         show(
             &mut out,
             format_args!("Already up to date. Nothing written.\n"),
@@ -149,6 +152,7 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
             ),
         )?;
     }
+    show_notes(&mut out)?;
     show(
         &mut out,
         format_args!("\nApply these changes to this project? [y/N] "),
@@ -171,7 +175,7 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
     show(
         &mut out,
         format_args!(
-            "Applied {} file change(s). Shared rules are ready in AGENTS.md and CLAUDE.md.\n\
+            "Applied {} file change(s). Shared rules are saved in AGENTS.md and CLAUDE.md.\n\
              To add another rule, reopen the wizard in this project folder.\n",
             changes.len()
         ),
