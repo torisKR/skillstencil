@@ -66,9 +66,8 @@ fn restore(path: &str) -> String {
     format!("{path}: missing from an existing profile. Restore the original from version control or a backup, then preview skillstencil sync in the project folder.")
 }
 
-// Match the wizard's orphan-source guard. Handwritten files alone are not
-// evidence of a managed profile, so they must not prevent first-time setup.
-pub(crate) fn has_managed_profile(root: &Path) -> Result<bool, String> {
+// Handwritten files alone do not indicate an existing managed profile.
+fn has_managed_profile(root: &Path) -> Result<bool, String> {
     if fs_guard::read(root, INDEX)?.is_some() {
         return Ok(true);
     }
@@ -261,18 +260,34 @@ where
     }
 }
 
-pub fn sync(root: &Path) -> Result<Vec<Target>, String> {
+/// Return the original source text, or None when no managed profile is detected.
+pub(crate) fn read_sources(root: &Path) -> Result<Option<(String, String)>, String> {
     let rules = fs_guard::read(root, RULES)?;
     let manifest = fs_guard::read(root, MANIFEST)?;
     match (rules, manifest) {
-        (Some(body), Some(manifest)) => {
-            sync_sources(root, &body.replace("\r\n", "\n"), &manifest.replace("\r\n", "\n"))
-        }
+        (Some(body), Some(manifest)) => Ok(Some((body, manifest))),
         (Some(_), None) => Err(restore(MANIFEST)),
         (None, Some(_)) => Err(restore(RULES)),
-        (None, None) if has_managed_profile(root)? => Err(restore(&format!("{RULES} and {MANIFEST}"))),
-        (None, None) => Err(format!("No shared profile found ({RULES} and {MANIFEST} are missing). In a new project folder, run skillstencil to enter your first rule or skillstencil init to preview starter files. For an existing setup, restore its sources.")),
+        (None, None) if has_managed_profile(root)? => {
+            Err(restore(&format!("{RULES} and {MANIFEST}")))
+        }
+        (None, None) => Ok(None),
     }
+}
+
+pub fn sync(root: &Path) -> Result<Vec<Target>, String> {
+    let Some((body, manifest)) = read_sources(root)? else {
+        return Err(format!(
+            "No shared profile found ({RULES} and {MANIFEST} are missing). \
+             In a new project folder, run skillstencil to enter your first rule or \
+             skillstencil init to preview starter files. For an existing setup, restore its sources."
+        ));
+    };
+    sync_sources(
+        root,
+        &body.replace("\r\n", "\n"),
+        &manifest.replace("\r\n", "\n"),
+    )
 }
 
 /// Render in memory, including when the editable sources have not been saved yet.

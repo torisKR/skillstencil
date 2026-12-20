@@ -33,15 +33,9 @@ fn answer(input: &mut impl BufRead) -> Result<Option<String>, String> {
 
 fn build(root: &Path, rule: &str) -> Result<Vec<Target>, String> {
     onboarding::check_root(root)?;
-    let old_rules = fs_guard::read(root, profile::RULES)?;
-    let old_catalog = fs_guard::read(root, profile::MANIFEST)?;
+    let (old_rules, old_catalog) = profile::read_sources(root)?.unzip();
     if old_rules.is_none() && rule.is_empty() {
         return Err("no shared rules yet; enter a rule to start".into());
-    }
-    if (old_rules.is_none() || old_catalog.is_none())
-        && (old_rules.is_some() || old_catalog.is_some() || profile::has_managed_profile(root)?)
-    {
-        return Err("incomplete profile; restore the original .skillstencil sources from version control or a backup before continuing".into());
     }
     if let Some(old) = &old_rules {
         profile::validate_source(profile::RULES, &old.replace("\r\n", "\n"))?;
@@ -95,13 +89,13 @@ fn show(out: &mut impl Write, args: std::fmt::Arguments<'_>) -> Result<(), Strin
 }
 
 pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<u8, String> {
-    let existing = fs_guard::read(root, profile::RULES)?.is_some();
     show(
         &mut out,
         format_args!(
             "SkillStencil · Shared rules for Codex and Claude Code\nProject: {root:?}\n\n"
         ),
     )?;
+    let existing = profile::read_sources(root)?.is_some();
     show(&mut out, format_args!("Rules are saved as project files. Do not paste credentials.\nWhat should both agents do? Example: List the tests you ran.\nRule (one line; Enter to {}): ", if existing { "keep current rules" } else { "cancel" }))?;
     let rule = answer(&mut input)?;
     if rule.is_none() || (!existing && rule.as_deref() == Some("")) {
