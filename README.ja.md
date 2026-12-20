@@ -86,7 +86,7 @@ update   CLAUDE.md
 current  .agents/skills/review-patch/SKILL.md
 current  .claude/skills/review-patch/SKILL.md
 current  .skillstencil/generated.tsv
-Drift: 2 file(s). Run sync to preview.
+Drift: 2 file(s). To preview, change `doctor` to `sync` in your command (e.g. `skillstencil sync`). Keep any --root argument.
 ```
 
 差分があるのは `AGENTS.md` と `CLAUDE.md` の 2 ファイルで、スキルは変わっていません。一時ディレクトリは `$DEMO` に残ります。試すのにアカウント、API キー、モデル呼び出しは不要です。

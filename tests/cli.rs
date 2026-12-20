@@ -72,7 +72,14 @@ fn preview_and_doctor_never_write() {
     r.cli("init", false, 0);
     assert!(!r.exists(".skillstencil"));
     r.cli("init", true, 0);
-    r.cli("doctor", false, 1);
+    let drift = r.cli("doctor", false, 1);
+    let stdout = String::from_utf8(drift.stdout).unwrap();
+    let hint = stdout.lines().last().unwrap();
+    assert!(
+        hint.contains("skillstencil sync") && hint.contains("--root"),
+        "{hint}"
+    );
+    assert!(!hint.contains("--apply"), "{hint}");
     let o = r.cli("sync", false, 0);
     assert!(String::from_utf8_lossy(&o.stdout).contains("+# Working agreements"));
     assert!(!r.exists("AGENTS.md"));

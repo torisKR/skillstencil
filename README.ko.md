@@ -87,7 +87,7 @@ update   CLAUDE.md
 current  .agents/skills/review-patch/SKILL.md
 current  .claude/skills/review-patch/SKILL.md
 current  .skillstencil/generated.tsv
-Drift: 2 file(s). Run sync to preview.
+Drift: 2 file(s). To preview, change `doctor` to `sync` in your command (e.g. `skillstencil sync`). Keep any --root argument.
 ```
 
 계속 사용하려면 소스 저장소에서 다음을 실행합니다. crates.io가 아니라 방금 확인한 로컬 소스에서 설치합니다. 설치 후 명령이 보이지 않으면 Cargo의 bin 디렉터리를 PATH에 추가하거나 위에서 빌드한 바이너리를 사용하세요.
