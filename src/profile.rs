@@ -27,10 +27,7 @@ fn starter(root: &Path, path: &str, fallback: &str) -> Result<Target, String> {
 pub fn init(root: &Path) -> Result<Vec<Target>, String> {
     let rules = starter(root, RULES, STARTER_RULES)?;
     let catalog = starter(root, MANIFEST, STARTER_CATALOG)?;
-    let include_sample = catalog
-        .new
-        .lines()
-        .any(|row| row.starts_with("review-patch\t"));
+    let include_sample = catalog_lines(&catalog.new).any(|row| row.starts_with("review-patch\t"));
     let mut plan = vec![rules, catalog];
     if let Some(missing) = plan.iter().find(|t| t.old.is_none()) {
         if has_managed_profile(root)? {
@@ -197,9 +194,18 @@ pub(crate) fn validate_source(path: &str, s: &str) -> Result<(), String> {
     render::validate_prose(s).map_err(|e| format!("{path}: {e}"))
 }
 
+// Some editors prefix a UTF-8 file with a BOM. Ignore it only at byte zero
+// while parsing; keep the actual catalog bytes for previews and writes.
+fn catalog_lines(manifest: &str) -> std::str::Lines<'_> {
+    manifest
+        .strip_prefix('\u{feff}')
+        .unwrap_or(manifest)
+        .lines()
+}
+
 fn load(manifest: &str) -> Result<BTreeMap<String, String>, String> {
     let mut entries = BTreeMap::new();
-    for (i, line) in manifest.lines().enumerate() {
+    for (i, line) in catalog_lines(manifest).enumerate() {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
