@@ -18,4 +18,11 @@ demo="$workspace/project"
 mkdir "$demo"
 printf 'Temporary project: %s\n' "$demo"
 cd "$demo"
-CARGO_TARGET_DIR="$workspace/build" exec cargo run --quiet --release --locked --offline --manifest-path "$repo/Cargo.toml"
+# Ask Cargo's selected compiler; it need not be on PATH. The metadata-only
+# probe uses one platform even if Cargo normally builds for several. The demo
+# itself uses the compiler's host, which can differ from Cargo's platform.
+export CARGO_TARGET_DIR="$workspace/build"
+set -- --quiet --offline --locked --manifest-path "$repo/Cargo.toml"
+probe=$(cargo -vV | sed -n 's/^host: //p')
+host=$(cargo rustc "$@" --target "$probe" -- --print host-tuple)
+exec cargo run "$@" --release --target "$host"
