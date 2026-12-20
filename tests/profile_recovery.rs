@@ -161,6 +161,40 @@ fn missing_new_catalog_skill_names_the_exact_file_without_suggesting_starters() 
 }
 
 #[test]
+fn init_skips_the_sample_when_an_existing_catalog_omits_it() {
+    let r = Repo::new();
+    fs::create_dir_all(r.0.join(".skillstencil/skills")).unwrap();
+    fs::write(r.0.join(RULES), "Use our release checklist.\n").unwrap();
+    for catalog in [
+        "# No skills enabled.\n",
+        include_str!("../examples/mobile-release/.skillstencil/skills.tsv"),
+        "# review-patch\ta comment\nreview-patch-extra\tReplaces review-patch\r\n",
+    ] {
+        fs::write(r.0.join(CATALOG), catalog).unwrap();
+        let before = snapshot(&r.0);
+        for args in [&["init"][..], &["init", "--apply"]] {
+            let output = r.run(args, 0);
+            assert!(!output.contains(SKILL), "{output}");
+            assert_eq!(snapshot(&r.0), before);
+        }
+    }
+}
+
+#[test]
+fn init_can_fill_an_unsynced_sample_listed_in_a_custom_catalog() {
+    let r = Repo::new();
+    fs::create_dir_all(r.0.join(".skillstencil")).unwrap();
+    fs::write(r.0.join(RULES), "Use our checklist.\n").unwrap();
+    let catalog = "release-notes\tDraft notes.\r\nreview-patch\tCheck our patch.\r\n";
+    fs::write(r.0.join(CATALOG), catalog).unwrap();
+    assert!(r.run(&["init"], 0).contains(SKILL));
+    assert!(!r.0.join(SKILL).exists());
+    r.run(&["init", "--apply"], 0);
+    assert!(r.0.join(SKILL).is_file());
+    assert_eq!(fs::read(r.0.join(CATALOG)).unwrap(), catalog.as_bytes());
+}
+
+#[test]
 fn filling_a_never_synced_starter_preserves_the_existing_source() {
     let r = Repo::new();
     fs::create_dir(r.0.join(".skillstencil")).unwrap();
