@@ -135,6 +135,142 @@ class Wizard(unittest.TestCase):
                 t.exit()
             self.assertEqual(snapshot(self.root), completed)
 
+    def test_pasted_markdown_bullet_is_one_rule_in_preview_apply_and_rerun(self):
+        rule = "[ ] 실행한 테스트를 기록하세요."
+        for marker in ("- ", "* ", "+ "):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as sub:
+                root = Path(sub).resolve()
+                with Terminal(root) as t:
+                    self.preview(t, marker + rule)
+                    added = ("+- " + rule).encode()
+                    self.assertEqual(t.output.splitlines().count(added), 3)
+                    self.assertEqual(snapshot(root), {})
+                    t.send("y\n")
+                    t.until("Applied 5 file change(s)")
+                    t.exit()
+                for rel in (".skillstencil/rules.md", "AGENTS.md", "CLAUDE.md"):
+                    lines = (root / rel).read_text(encoding="utf-8").splitlines()
+                    self.assertEqual([line for line in lines if rule in line], ["- " + rule])
+                self.command("doctor", "--root", str(root))
+                saved = snapshot(root)
+                for spelling in (rule, "- " + rule, "* " + rule, "+ " + rule):
+                    with Terminal(root) as t:
+                        self.start(t, spelling)
+                        t.until("Already up to date.")
+                        self.assertNotIn(b"[y/N]", t.output)
+                        t.exit()
+                    self.assertEqual(snapshot(root), saved)
+
+    def test_repeating_exact_legacy_bullet_leaves_synced_files_unchanged(self):
+        # Older wizards added "- " to verbatim input, including pasted markers.
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+        for entered in ("- [ ] Verify restores.", "* [ ] Verify restores.",
+                        "+ [ ] Verify restores.", "+\t[ ] Verify restores.", "- ..."):
+            with self.subTest(entered=entered):
+                self.put(".skillstencil/rules.md", f"# Project rules\n- {entered}\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, entered)
+                    t.until("Nothing written.")
+                    self.assertIn(b"Already up to date.", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    t.exit()
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_adding_rule_does_not_flatten_handwritten_nested_entries(self):
+        rule = "[ ] Verify restores."
+        original = f"# My checklist\n- QA steps:\n  - {rule}\n- Example:\n  ```text\n  - * {rule}\n"
+        self.put(".skillstencil/rules.md", original)
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.preview(t, "* " + rule)
+            self.assertEqual(snapshot(self.root), before)
+            self.assertEqual(t.output.splitlines().count(("+- " + rule).encode()), 3)
+            t.send("y\n")
+            t.until("Applied 3 file change(s)")
+            t.exit()
+        expected = (original + "- " + rule + "\n").encode()
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(), expected)
+        for rel in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn(expected, (self.root / rel).read_bytes())
+        self.command("doctor")
+
+    def test_fenced_code_examples_do_not_count_as_saved_rules(self):
+        rule = "[ ] Verify restores."
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+        cases = (("# Examples\n", "```text", "```"),
+                 ("# Examples\n", " ```text", "```"),
+                 ("-  Not a parent of this fence.\n", "  ```text", "   ```"),
+                 ("* * *\n", "   ~~~~text\n   ~~~", "  ~~~~~ \t"))
+        for prefix, opening, closing in cases:
+            with self.subTest(opening=opening):
+                original = f"{prefix}{opening}\n- {rule}\n- * {rule}\n{closing}\n"
+                self.put(".skillstencil/rules.md", original)
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, "* " + rule)
+                    t.until("Nothing written.")
+                    self.assertIn(b"Preview: 3 file change(s)", t.output)
+                    t.until("[y/N]")
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("y\n")
+                    t.until("Applied 3 file change(s)")
+                    t.exit()
+                expected = (original + "- " + rule + "\n").encode()
+                self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(), expected)
+                for rel in ("AGENTS.md", "CLAUDE.md"):
+                    self.assertIn(expected, (self.root / rel).read_bytes())
+                self.command("doctor")
+
+    def test_unclosed_code_example_cannot_hide_a_new_rule(self):
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+        for indent in range(4):
+            with self.subTest(indent=indent):
+                self.put(".skillstencil/rules.md", f"# Example\n{' ' * indent}```text\n- Old example.\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, "* [ ] Verify restores.")
+                    t.until("Nothing written.")
+                    self.assertIn(b"close the Markdown code fence", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    t.exit(2)
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_fence_markers_inside_a_comment_do_not_block_an_unrelated_rule(self):
+        original = "# Notes\n<!-- An example shown to editors only:\n```text\nnot a fence\n-->\n"
+        self.put(".skillstencil/rules.md", original)
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        rule = "[ ] Verify restores."
+        with Terminal(self.root) as t:
+            self.start(t, "* " + rule)
+            t.until("Nothing written.")
+            self.assertIn(b"Preview: 3 file change(s)", t.output)
+            t.until("[y/N]")
+            self.assertEqual(snapshot(self.root), before)
+            t.send("y\n")
+            t.until("Applied 3 file change(s)")
+            t.exit()
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(),
+                         (original + "- " + rule + "\n").encode())
+        self.command("doctor")
+
+    def test_spaced_thematic_break_is_not_stripped_as_a_bullet(self):
+        with Terminal(self.root) as t:
+            self.preview(t, "* * *")
+            self.assertEqual(t.output.splitlines().count(b"+- * * *"), 3)
+            self.assertEqual(snapshot(self.root), {})
+            t.send("y\n")
+            t.until("Applied 5 file change(s)")
+            t.exit()
+        self.assertTrue((self.root / ".skillstencil/rules.md").read_bytes().endswith(b"- * * *\n"))
+
     def test_override_advisory_before_consent_and_on_unchanged_rerun(self):
         override = self.root / "AGENTS.override.md"
         # Its contents are private and need not even be valid text.
