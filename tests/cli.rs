@@ -88,6 +88,101 @@ fn preview_and_doctor_never_write() {
 }
 
 #[test]
+fn catalog_errors_point_to_the_column_and_fix_without_echoing_input_or_writing() {
+    let r = Repo::synced();
+    let private = "Not for terminal output";
+    let long_id = "a".repeat(65);
+    let long_description = "한".repeat(171); // 513 UTF-8 bytes, not 513 characters.
+    let cases = [
+        (format!("review-patch {private}"), "one actual tab"),
+        (
+            format!("\t{private}"),
+            "invalid ID (column 1): enter a skill ID",
+        ),
+        (
+            format!("Review-Patch\t{private}"),
+            "lowercase ASCII letters",
+        ),
+        (
+            format!("{long_id}\t{private}"),
+            "at most 64 ASCII characters",
+        ),
+        (format!("team--qa\t{private}"), "single hyphen between"),
+        (
+            format!("lpt2\t{private}"),
+            "blocked for Windows compatibility",
+        ),
+        (
+            format!("review-patch\t{private}\tteam"),
+            "remove the extra tab",
+        ),
+        ("review-patch\t ".into(), "enter a short description"),
+        (
+            format!("review-patch\t{private} "),
+            "remove leading or trailing whitespace",
+        ),
+        (
+            format!("review-patch\t{long_description}"),
+            "at most 512 UTF-8 bytes",
+        ),
+        (
+            format!("review-patch\t@{private}"),
+            "invalid description (column 2): reserved marker",
+        ),
+    ];
+    let files = [
+        "AGENTS.md",
+        "CLAUDE.md",
+        CODEX,
+        CLAUDE,
+        ".skillstencil/generated.tsv",
+        BASE,
+    ];
+    let original = files.map(|path| r.get(path));
+    r.put(SOURCE, "A pending source edit.\n");
+    for (bad_row, hint) in cases {
+        let catalog = format!("# team skills\r\n\r\n{bad_row}\r\n");
+        r.put(LIST, &catalog);
+        for (cmd, apply) in [("doctor", false), ("sync", false), ("sync", true)] {
+            let result = r.cli(cmd, apply, 2);
+            let message = String::from_utf8(result.stderr).unwrap();
+            assert!(
+                message.contains(&format!("{LIST}:3: ")) && message.contains(hint),
+                "{message}"
+            );
+            assert!(!message.contains(private), "{message}");
+            assert!(result.stdout.is_empty());
+        }
+        assert_eq!(r.get(LIST), catalog);
+        assert_eq!(r.get(SOURCE), "A pending source edit.\n");
+        assert_eq!(files.map(|path| r.get(path)), original);
+    }
+}
+
+#[test]
+fn catalog_accepts_an_id_on_the_limit_and_a_512_byte_unicode_description() {
+    let r = Repo::new();
+    let id = format!("1-{}", "a".repeat(62));
+    let description = format!("{}ok", "한".repeat(170));
+    assert_eq!((id.len(), description.len()), (64, 512));
+    let catalog = format!("{id}\t{description}\r\n");
+    r.put(SOURCE, "List the tests.\n");
+    r.put(LIST, &catalog);
+    r.put(
+        &format!(".skillstencil/skills/{id}.md"),
+        "Review the release.\n",
+    );
+    r.cli("sync", false, 0);
+    assert!(!r.exists("AGENTS.md") && !r.exists("CLAUDE.md"));
+    r.cli("sync", true, 0);
+    r.cli("doctor", false, 0);
+    let codex = r.get(&format!(".agents/skills/{id}/SKILL.md"));
+    assert!(codex.contains(&description));
+    assert_eq!(codex, r.get(&format!(".claude/skills/{id}/SKILL.md")));
+    assert_eq!(r.get(LIST), catalog);
+}
+
+#[test]
 fn outputs_are_idempotent_rules_and_valid_skill_frontmatter() {
     let r = Repo::synced();
     let a = r.get(CODEX);

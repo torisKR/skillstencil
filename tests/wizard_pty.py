@@ -133,6 +133,44 @@ class Wizard(unittest.TestCase):
                     t.exit()
                 self.assertEqual(snapshot(self.root), {})
 
+    def test_fix_only_the_catalog_cell_then_retry_the_wizard(self):
+        self.command("init", "--apply")
+        self.command("sync", "--apply")
+        catalog = self.root / ".skillstencil/skills.tsv"
+        private = b"PRIVATE_CATALOG_DESCRIPTION"
+        catalog.write_bytes(b"# team skills\r\n\r\nreview-patch\t" + private + b" \r\n")
+        broken = snapshot(self.root)
+        rule = "List the device tested."
+        with Terminal(self.root) as t:
+            self.start(t, rule)
+            t.until("remove leading or trailing whitespace")
+            t.exit(2)
+            self.assertIn(b".skillstencil/skills.tsv:3: invalid description (column 2)", t.output)
+            self.assertNotIn(private, t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+        self.assertEqual(snapshot(self.root), broken)
+
+        # Fix the whitespace only. The next run previews normally and still needs consent.
+        fixed = catalog.read_bytes().replace(private + b" \r\n", private + b"\r\n")
+        catalog.write_bytes(fixed)
+        before = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("\n")
+            t.until("Cancelled.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            t.send("y\n")
+            t.until("Applied ")
+            t.exit()
+        self.command("doctor")
+        self.assertEqual(catalog.read_bytes(), fixed)
+        for target in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn(rule.encode(), (self.root / target).read_bytes())
+
     def test_empty_first_rule_cancels(self):
         with Terminal(self.root) as t:
             self.start(t, "")
