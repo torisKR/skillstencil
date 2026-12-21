@@ -213,6 +213,37 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.command("doctor")
 
+    def test_missing_sources_report_recovery_before_rule_entry(self):
+        with Terminal(self.root) as t:
+            self.preview(t, "Report the test results.")
+            t.send("y\n")
+            t.until("Applied ")
+            t.exit()
+        rules = self.root / ".skillstencil/rules.md"
+        catalog = self.root / ".skillstencil/skills.tsv"
+        complete = snapshot(self.root)
+        for missing in ((rules,), (catalog,), (rules, catalog)):
+            with self.subTest(missing=missing):
+                for path in missing:
+                    path.unlink()
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("preview skillstencil sync")
+                    t.exit(2)
+                    self.assertIn(b"version control or a backup", t.output)
+                    for path in missing:
+                        self.assertIn(os.fsencode(path.relative_to(self.root)), t.output)
+                    self.assertNotIn(b"Rule (one line", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+                for path in missing:
+                    path.write_bytes(complete[path.relative_to(self.root)])
+                with Terminal(self.root) as t:
+                    self.start(t, "")
+                    t.until("Already up to date.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), complete)
+
     def test_concurrent_edit_after_preview_aborts_before_first_write(self):
         with Terminal(self.root) as t:
             self.preview(t, "List tests.")
@@ -248,7 +279,8 @@ class Wizard(unittest.TestCase):
                     rule = "@no-import"
                 before = snapshot(self.root)
                 with Terminal(self.root) as t:
-                    self.start(t, rule)
+                    if case not in ("symlink", "orphan", "partial"):
+                        self.start(t, rule)
                     t.until("skillstencil: ")
                     t.exit(2)
                     self.assertNotIn(b"[y/N]", t.output)
