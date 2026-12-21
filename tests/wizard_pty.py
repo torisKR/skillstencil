@@ -321,6 +321,27 @@ class Wizard(unittest.TestCase):
                     self.assertEqual(snapshot(demo), {})
                 self.assertEqual(snapshot(self.root), caller)
 
+    def test_editor_saved_catalog_is_not_rewritten_by_the_wizard(self):
+        self.command("init", "--apply")
+        catalog = self.root / ".skillstencil/skills.tsv"
+        original = b"\xef\xbb\xbf" + catalog.read_bytes().replace(b"\n", b"\r\n")
+        catalog.write_bytes(original)
+        before = snapshot(self.root)
+        rule = "Review mobile saves."
+        for confirm in (False, True):
+            with Terminal(self.root) as t:
+                self.preview(t, rule)
+                self.assertEqual(snapshot(self.root), before)
+                t.send("y\n" if confirm else "\n")
+                t.until("Applied " if confirm else "Cancelled.")
+                t.exit()
+            if not confirm:
+                self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(catalog.read_bytes(), original)
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn(rule, (self.root / name).read_text())
+        self.command("doctor")
+
     def test_piped_input_does_not_launch_wizard(self):
         result = subprocess.run([BIN], input=b"Rule.\ny\n", cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode, 0)

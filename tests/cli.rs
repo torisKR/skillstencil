@@ -176,6 +176,46 @@ fn input_allowlist_ignores_unlisted_files_and_rejects_bad_ids() {
 }
 
 #[test]
+fn catalog_with_one_utf8_bom_keeps_its_bytes_and_renders_for_both_agents() {
+    for eol in ["\n", "\r\n"] {
+        for first in ["", "# team skills\n"] {
+            let r = Repo::new();
+            r.put(SOURCE, "Keep each rule short.\n");
+            let catalog =
+                format!("\u{feff}{first}review-patch\tReview a change.\n").replace('\n', eol);
+            r.put(LIST, &catalog);
+            let preview = r.cli("init", false, 0);
+            assert!(String::from_utf8_lossy(&preview.stdout).contains(BASE));
+            assert!(!r.exists(BASE));
+            r.cli("init", true, 0);
+            r.cli("doctor", false, 1);
+            r.cli("sync", false, 0);
+            assert!(!r.exists(CODEX) && !r.exists(CLAUDE));
+            r.cli("sync", true, 0);
+            r.cli("doctor", false, 0);
+            assert_eq!(r.get(LIST), catalog);
+            assert_eq!(r.get(CODEX), r.get(CLAUDE));
+            assert!(r.get(CODEX).contains("description: 'Review a change.'"));
+        }
+    }
+}
+
+#[test]
+fn a_second_bom_or_bom_in_a_later_skill_id_remains_invalid() {
+    for catalog in [
+        "\u{feff}\u{feff}review-patch\tReview a change.",
+        "# team skills\n\u{feff}review-patch\tReview a change.",
+    ] {
+        let r = Repo::init();
+        r.put(LIST, catalog);
+        let err = r.cli("sync", true, 2);
+        assert!(String::from_utf8_lossy(&err.stderr).contains("invalid ID"));
+        assert_eq!(r.get(LIST), catalog);
+        assert!(!r.exists("AGENTS.md") && !r.exists(CODEX));
+    }
+}
+
+#[test]
 fn body_and_metadata_are_plain_text_only() {
     let r = Repo::init();
     for raw in [
