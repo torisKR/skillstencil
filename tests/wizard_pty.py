@@ -536,6 +536,44 @@ class Wizard(unittest.TestCase):
                     self.assertEqual(snapshot(demo), {})
                 self.assertEqual(snapshot(self.root), caller)
 
+    def test_editor_resaved_root_files_keep_their_bom_and_line_endings(self):
+        with Terminal(self.root) as t:
+            self.preview(t, "List the tests you ran.")
+            t.send("y\n")
+            t.until("Applied 5 file change(s)")
+            t.exit()
+        bom = b"\xef\xbb\xbf"
+        targets = ((self.root / "AGENTS.md", b"\n"), (self.root / "CLAUDE.md", b"\r\n"))
+        for path, nl in targets:
+            path.write_bytes(bom + path.read_bytes().replace(b"\n", nl) + b"Handwritten notes." + nl)
+        original = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.start(t, "")
+            t.until("Already up to date.")
+            t.exit()
+        self.command("doctor")
+        self.assertEqual(snapshot(self.root), original)
+
+        rule = "실행한 기기를 기록하세요."
+        for apply in (False, True):
+            with self.subTest(apply=apply), Terminal(self.root) as t:
+                self.preview(t, rule)
+                self.assertEqual(t.output.splitlines().count(("+- " + rule).encode()), 3)
+                self.assertEqual(snapshot(self.root), original)
+                t.send("y\n" if apply else "\n")
+                t.until("Applied 3 file change(s)" if apply else "Cancelled.")
+                t.exit()
+            if not apply:
+                self.assertEqual(snapshot(self.root), original)
+        for path, nl in targets:
+            saved = path.read_bytes()
+            self.assertTrue(saved.startswith(bom + b"<!-- skillstencil:rules:v1 "))
+            self.assertEqual(saved.count(bom), 1)
+            self.assertIn(nl + ("- " + rule).encode() + nl, saved)
+            self.assertTrue(saved.endswith(nl + b"Handwritten notes." + nl))
+            self.assertEqual(saved.count(b"\r\n"), saved.count(b"\n") if nl == b"\r\n" else 0)
+        self.command("doctor")
+
     def test_editor_saved_catalog_is_not_rewritten_by_the_wizard(self):
         self.command("init", "--apply")
         catalog = self.root / ".skillstencil/skills.tsv"
