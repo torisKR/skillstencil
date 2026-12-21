@@ -301,6 +301,18 @@ class Wizard(unittest.TestCase):
                                        capture_output=True, timeout=10)
                 self.assertEqual(piped.returncode, 2)
                 self.assertEqual(list(Path(tmp).iterdir()), [])
+                if confirm:
+                    env["CARGO_BUILD_TARGET"] = "wasm32-unknown-unknown"
+                    # Cargo can select a compiler other than the one on PATH.
+                    compiler = shutil.which(env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC") or "rustc")
+                    if compiler:
+                        shim = Path(tmp) / "path" / "rustc"
+                        shim.parent.mkdir()
+                        shim.write_text("#!/bin/sh\nexit 1\n")
+                        shim.chmod(0o755)
+                        env.pop("RUSTC", None)
+                        env["CARGO_BUILD_RUSTC"] = os.path.abspath(compiler)
+                        env["PATH"] = str(shim.parent) + os.pathsep + env["PATH"]
                 with Terminal(self.root, cmd, env) as t:
                     t.until("Rule (one line", timeout=90)  # fresh offline release build
                     demo, = Path(tmp).glob("skillstencil-demo.*/project")
