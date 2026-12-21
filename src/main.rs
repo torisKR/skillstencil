@@ -18,16 +18,50 @@ Getting started: open your project folder in a terminal and run
   skillstencil    Enter a shared rule, preview the changes, then choose whether to write.
 
 Optional commands for automation and agent-assisted setup:
-Usage: skillstencil <connect|init|sync|doctor> [--root DIR] [--apply]
+Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
+       skillstencil doctor [--root DIR]
 
-  connect  Preview project-local skill files. --apply adds missing files.
-  init     Preview editable starter files. --apply creates missing files.
-  sync     Preview agent file changes. --apply writes managed outputs.
+  connect  Preview project-local setup skill files.
+  init     Preview editable starter files in .skillstencil/.
+  sync     Preview generated rules and skills.
   doctor   Check for drift without writing. Exit 1 means drift.
 
-Runs in the current directory unless --root is specified. Subcommands without
---apply never write files. Conflicts or invalid inputs exit 2. SkillStencil does not
-launch agents, sign in, use the network, or access user-wide settings.";
+Run skillstencil <command> --help for details. Subcommands use the current
+directory unless --root is specified, and never write files without --apply.
+Conflicts or invalid inputs exit 2. SkillStencil does not launch agents, sign in,
+use the network, or access user-wide settings.";
+
+fn print_subcommand_help(command: &str, can_apply: bool) {
+    let detail = match command {
+        "connect" => {
+            "Preview the project-local setup skill for Codex and Claude Code.\n\
+                      Applying adds missing setup files; it does not launch either agent."
+        }
+        "init" => {
+            "Preview editable starter files in .skillstencil/.\n\
+                   Applying creates missing sources; it does not generate agent files.\n\
+                   After editing the sources, use sync to preview generated files."
+        }
+        "sync" => {
+            "Preview changes to AGENTS.md and CLAUDE.md and to explicitly listed skills\n\
+                   from .skillstencil/."
+        }
+        "doctor" => {
+            "Check whether generated rules and skills are up to date, without writing.\n\
+                     Exit codes: 0 = current, 1 = drift, 2 = error or conflict."
+        }
+        _ => unreachable!("subcommand was validated before parsing its options"),
+    };
+    let apply_usage = if can_apply { " [--apply]" } else { "" };
+    println!(
+        "Usage: skillstencil {command} [--root DIR]{apply_usage}\n\n{detail}\n\n\
+         Options:\n  --root DIR  Use this project folder instead of the current directory."
+    );
+    if can_apply {
+        println!("  --apply     Write planned changes. Omit to preview without writing.");
+    }
+    println!("  -h, --help  Show help for this command.");
+}
 
 #[derive(PartialEq, Eq)]
 struct Target {
@@ -102,18 +136,19 @@ fn run() -> Result<u8, String> {
     if !matches!(command, "connect" | "init" | "sync" | "doctor") {
         return Err("expected connect, init, sync or doctor (see --help)".into());
     }
+    let can_apply = command != "doctor";
     let mut dir = None;
     let mut apply = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
-            Some("--apply") if !apply && command != "doctor" => apply = true,
+            Some("--apply") if !apply && can_apply => apply = true,
             Some("--root") if dir.is_none() => {
                 dir = Some(PathBuf::from(
                     args.next().ok_or("--root needs a directory")?,
                 ))
             }
             Some("--help" | "-h") => {
-                println!("{HELP}");
+                print_subcommand_help(command, can_apply);
                 return Ok(0);
             }
             _ => return Err("unknown, duplicate, or unsupported option (see --help)".into()),
