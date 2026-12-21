@@ -167,19 +167,34 @@ fn managed_skill_trailer(path: &Path) -> Result<bool, String> {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c)))
 }
 
-fn id_ok(s: &str) -> bool {
+fn validate_id(s: &str) -> Result<(), &'static str> {
+    if s.is_empty() {
+        return Err("enter a skill ID, for example review-patch");
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err("use lowercase ASCII letters, digits, or hyphens, for example review-patch");
+    }
+    if s.len() > 64 {
+        return Err("shorten the skill ID to at most 64 ASCII characters");
+    }
+    if s.starts_with('-') || s.ends_with('-') || s.contains("--") {
+        return Err("use a single hyphen between letters or digits, not at either end");
+    }
     let device = matches!(s, "con" | "prn" | "aux" | "nul" | "conin" | "conout")
         || ((s.starts_with("com") || s.starts_with("lpt"))
             && s.len() == 4
             && s.as_bytes()[3].is_ascii_digit());
-    !device
-        && !s.is_empty()
-        && s.len() <= 64
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !s.starts_with('-')
-        && !s.ends_with('-')
-        && !s.contains("--")
+    if device {
+        return Err("this name is blocked for Windows compatibility; choose a different ID");
+    }
+    Ok(())
+}
+
+fn id_ok(s: &str) -> bool {
+    validate_id(s).is_ok()
 }
 
 fn source(root: &Path, path: &str) -> Result<String, String> {
@@ -203,20 +218,34 @@ fn load(manifest: &str) -> Result<BTreeMap<String, String>, String> {
         if line.trim().is_empty() || line.starts_with('#') {
             continue;
         }
-        let (id, desc) = line
-            .split_once('\t')
-            .ok_or_else(|| format!("{MANIFEST}:{}: use id<TAB>description", i + 1))?;
-        if !id_ok(id)
-            || desc.trim() != desc
-            || desc.is_empty()
-            || desc.len() > 512
-            || desc.contains('\t')
-        {
-            return Err(format!("{MANIFEST}:{}: invalid ID or description", i + 1));
+        let row = i + 1;
+        let (id, desc) = line.split_once('\t').ok_or_else(|| {
+            format!(
+                "{MANIFEST}:{row}: separate the ID and description with one actual tab, not spaces"
+            )
+        })?;
+        validate_id(id)
+            .map_err(|reason| format!("{MANIFEST}:{row}: invalid ID (column 1): {reason}"))?;
+        let desc_error = if desc.contains('\t') {
+            Some("remove the extra tab; use spaces within the description")
+        } else if desc.trim().is_empty() {
+            Some("enter a short description of when to use this skill")
+        } else if desc.trim() != desc {
+            Some("remove leading or trailing whitespace")
+        } else if desc.len() > 512 {
+            Some("shorten the description to at most 512 UTF-8 bytes")
+        } else {
+            None
+        };
+        if let Some(reason) = desc_error {
+            return Err(format!(
+                "{MANIFEST}:{row}: invalid description (column 2): {reason}"
+            ));
         }
-        render::validate_prose(desc).map_err(|e| format!("{MANIFEST}:{}: {e}", i + 1))?;
+        render::validate_prose(desc)
+            .map_err(|e| format!("{MANIFEST}:{row}: invalid description (column 2): {e}"))?;
         if entries.insert(id.to_owned(), desc.to_owned()).is_some() {
-            return Err(format!("{MANIFEST}:{}: duplicate ID {id}", i + 1));
+            return Err(format!("{MANIFEST}:{row}: duplicate ID {id}"));
         }
         if entries.len() > 64 {
             return Err(format!("{MANIFEST}: at most 64 skills"));
