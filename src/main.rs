@@ -37,7 +37,6 @@ struct Target {
 }
 
 fn diff(out: &mut impl Write, old: &str, new: &str) -> io::Result<()> {
-    // Common prefix/suffix make one deterministic, human-readable changed hunk.
     // Preserve final-newline changes rather than comparing str::lines() alone.
     let a: Vec<_> = old.split_inclusive('\n').collect();
     let b: Vec<_> = new.split_inclusive('\n').collect();
@@ -48,8 +47,28 @@ fn diff(out: &mut impl Write, old: &str, new: &str) -> io::Result<()> {
         .zip(b[p..].iter().rev())
         .take_while(|(x, y)| x == y)
         .count();
-    writeln!(out, "  @@ from line {} @@", p + 1)?;
-    for (prefix, lines) in [('-', &a[p..a.len() - s]), ('+', &b[p..b.len() - s])] {
+    let a = &a[p..a.len() - s];
+    let b = &b[p..b.len() - s];
+    // A changed marker and an appended rule bracket the unchanged rule body.
+    // Split at aligned equal lines without a quadratic full-file diff.
+    let mut start = 0;
+    for (i, (left, right)) in a.iter().zip(b).enumerate() {
+        if left == right {
+            if start < i {
+                diff_hunk(out, p + start + 1, &a[start..i], &b[start..i])?;
+            }
+            start = i + 1;
+        }
+    }
+    if start < a.len() || start < b.len() {
+        diff_hunk(out, p + start + 1, &a[start..], &b[start..])?;
+    }
+    Ok(())
+}
+
+fn diff_hunk(out: &mut impl Write, line: usize, old: &[&str], new: &[&str]) -> io::Result<()> {
+    writeln!(out, "  @@ from line {line} @@")?;
+    for (prefix, lines) in [('-', old), ('+', new)] {
         for line in lines {
             writeln!(
                 out,
@@ -191,5 +210,25 @@ fn main() -> ExitCode {
             eprintln!("skillstencil: {e}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::diff;
+
+    #[test]
+    fn separated_edits_keep_old_line_numbers_and_final_newline_annotations() {
+        let mut out = Vec::new();
+        diff(
+            &mut out,
+            "keep\r\nold\r\nkeep\r\nold tail",
+            "keep\r\nnew\r\nkeep\r\nnew tail\r\nadded tail\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  @@ from line 2 @@\n-old\n+new\n  @@ from line 4 @@\n-old tail\n  (no final newline)\n+new tail\n+added tail\n"
+        );
     }
 }
