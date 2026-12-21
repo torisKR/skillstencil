@@ -41,10 +41,19 @@ pub fn rules(old: &str, rules: &str) -> Result<String, String> {
     let (before, rest) = old
         .split_once(BEGIN)
         .ok_or("invalid managed rules marker")?;
-    let (stamp, rest) = rest
+    let (contents, after) = rest.split_once(END).ok_or("missing managed rules end")?;
+    // Handwritten notes can use different line endings from the managed block.
+    // Recognize CRLF only when every managed line (including the header) uses it.
+    let crlf = contents.ends_with("\r\n")
+        && contents
+            .split_inclusive('\n')
+            .all(|line| line.ends_with("\r\n"));
+    let normalized = crlf.then(|| contents.replace("\r\n", "\n"));
+    let (stamp, previous) = normalized
+        .as_deref()
+        .unwrap_or(contents)
         .split_once(" -->\n")
         .ok_or("invalid managed rules header")?;
-    let (previous, after) = rest.split_once(END).ok_or("missing managed rules end")?;
     if !(before.is_empty() || before.ends_with('\n'))
         || !(after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
         || stamp != checksum(previous)
@@ -53,6 +62,11 @@ pub fn rules(old: &str, rules: &str) -> Result<String, String> {
             "managed rules changed; reconcile edits with .skillstencil/rules.md first".into(),
         );
     }
+    let block = if crlf {
+        block.replace('\n', "\r\n")
+    } else {
+        block
+    };
     Ok(format!("{before}{block}{after}"))
 }
 
@@ -100,4 +114,39 @@ pub fn validate_prose(raw: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rules;
+
+    #[test]
+    fn managed_rules_keep_their_line_endings_independently_of_handwritten_notes() {
+        let original = rules("", "List tests.\n").unwrap();
+        let updated = rules("", "List test results.\n").unwrap();
+        for (managed, notes) in [("\r\n", "\n"), ("\n", "\r\n")] {
+            let surround = |block: &str| {
+                format!(
+                    "Team notes{notes}{}Local notes{notes}Last line",
+                    block.replace('\n', managed)
+                )
+            };
+            let old = surround(&original);
+            assert_eq!(rules(&old, "List tests.\n").unwrap(), old);
+            assert_eq!(
+                rules(&old, "List test results.\n").unwrap(),
+                surround(&updated)
+            );
+            assert!(rules(&old.replace("List tests.", "My edited rule."), "New rule.").is_err());
+        }
+    }
+
+    #[test]
+    fn inconsistent_line_endings_inside_the_managed_block_still_conflict() {
+        let crlf = rules("", "List tests.\nReport results.\n")
+            .unwrap()
+            .replace('\n', "\r\n");
+        let mixed = crlf.replace("List tests.\r\n", "List tests.\n");
+        assert!(rules(&mixed, "New rule.").is_err());
+    }
 }
