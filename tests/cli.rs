@@ -60,6 +60,73 @@ impl Drop for Repo {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
+#[test]
+fn general_help_does_not_list_apply_for_doctor() {
+    let r = Repo::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+        .current_dir(&r.0)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    assert!(help.contains("Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]"));
+    assert!(help
+        .lines()
+        .any(|line| line.trim() == "skillstencil doctor [--root DIR]"));
+    assert!(help.contains("skillstencil <command> --help"));
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read_dir(&r.0).unwrap().count(), 0);
+}
+
+#[test]
+fn subcommand_help_explains_the_selected_command_without_accessing_the_project() {
+    let r = Repo::new();
+    let missing = r.0.join("missing project");
+    for (command, accepts_apply, purpose, next_step) in [
+        (
+            "connect",
+            true,
+            "project-local setup skill",
+            "does not launch",
+        ),
+        ("init", true, "editable starter files", "does not generate"),
+        (
+            "sync",
+            true,
+            "from .skillstencil/",
+            "AGENTS.md and CLAUDE.md",
+        ),
+        (
+            "doctor",
+            false,
+            "without writing",
+            "0 = current, 1 = drift, 2 = error or conflict",
+        ),
+    ] {
+        for flag in ["--help", "-h"] {
+            let mut cli = Command::new(env!("CARGO_BIN_EXE_skillstencil"));
+            cli.current_dir(&r.0)
+                .args([command, "--root"])
+                .arg(&missing);
+            if accepts_apply {
+                cli.arg("--apply");
+            }
+            let out = cli.arg(flag).output().unwrap();
+            assert_eq!(out.status.code(), Some(0), "{command} {flag}: {out:?}");
+            assert!(out.stderr.is_empty(), "{command} {flag}: {out:?}");
+            let help = String::from_utf8(out.stdout).unwrap();
+            let option = if accepts_apply { " [--apply]" } else { "" };
+            let usage = format!("Usage: skillstencil {command} [--root DIR]{option}");
+            assert_eq!(help.lines().next(), Some(usage.as_str()), "{help}");
+            assert!(help.contains(purpose) && help.contains(next_step), "{help}");
+            assert!(help.contains("current directory"));
+            assert_eq!(help.contains("--apply"), accepts_apply);
+        }
+    }
+    assert_eq!(fs::read_dir(&r.0).unwrap().count(), 0);
+}
+
 const SOURCE: &str = ".skillstencil/rules.md";
 const LIST: &str = ".skillstencil/skills.tsv";
 const BASE: &str = ".skillstencil/skills/review-patch.md";
