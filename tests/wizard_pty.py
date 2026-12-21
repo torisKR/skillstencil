@@ -557,6 +557,86 @@ class Wizard(unittest.TestCase):
             self.assertIn(rule, (self.root / name).read_text())
         self.command("doctor")
 
+    def test_handwritten_root_bullets_are_reusable_without_reformatting(self):
+        rule = "[ ] 기기 이름을 기록하세요."
+        self.put(".skillstencil/skills.tsv", "# No skills.\r\n")
+        for indent in range(4):
+            for mark in "-*+":
+                for gap in (" ", "\t"):
+                    with self.subTest(indent=indent, mark=mark, gap=gap):
+                        self.put(".skillstencil/rules.md",
+                                 f"# Handwritten notes\r\n\r\n{' ' * indent}{mark}{gap}{rule}\r\n")
+                        self.command("sync", "--apply")
+                        before = snapshot(self.root)
+                        for entered in (rule, "* " + rule):
+                            with Terminal(self.root) as t:
+                                self.start(t, entered)
+                                t.until("Nothing written.")
+                                self.assertIn(b"Already up to date.", t.output)
+                                self.assertNotIn(b"Preview:", t.output)
+                                t.exit()
+                            self.assertEqual(snapshot(self.root), before)
+
+    def test_handwritten_duplicate_still_previews_only_unsynced_outputs(self):
+        rule = "Record the tested device."
+        self.put(".skillstencil/skills.tsv", "# No skills.\r\n")
+        self.put(".skillstencil/rules.md", "# Starting notes\r\n")
+        self.command("sync", "--apply")
+        # No heading, no final newline; the source spelling is the user's.
+        original = "\ufeff   +\t" + rule + "  "
+        self.put(".skillstencil/rules.md", original)
+        before = snapshot(self.root)
+        for apply in (False, True):
+            with Terminal(self.root) as t:
+                self.preview(t, rule)
+                self.assertIn(b"Preview: 2 file change(s)", t.output)
+                self.assertNotIn(b"update  .skillstencil/rules.md", t.output)
+                self.assertEqual(snapshot(self.root), before)
+                t.send("yes\n" if apply else "\n")
+                t.until("Applied 2 file change(s)" if apply else "Cancelled.")
+                t.exit()
+            if not apply:
+                self.assertEqual(snapshot(self.root), before)
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(), original.encode())
+        self.command("doctor")
+        saved = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.start(t, "* " + rule)
+            t.until("Already up to date.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), saved)
+
+    def test_non_rules_do_not_suppress_preview_or_addition(self):
+        rule = "Record the device."
+        # Each spelling is visible here only as an example, not as a root item.
+        original = (
+            "# Examples\r\n"
+            f"- Parent:\r\n  * {rule}\r\n"
+            f"1. More examples:\r\n   +\t{rule}\r\n"
+            f"~~~md\r\n   * {rule}\r\n~~~\r\n"
+            f"<!-- old note\r\n+ {rule}\r\n-->\r\n"
+            f"    - {rule}\r\n"
+            f"* + {rule}\r\n"
+        )
+        self.put(".skillstencil/rules.md", original)
+        self.put(".skillstencil/skills.tsv", "# No skills.\r\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        for apply in (False, True):
+            with Terminal(self.root) as t:
+                self.preview(t, "+ " + rule)
+                self.assertEqual(snapshot(self.root), before)
+                t.send("yes\n" if apply else "\n")
+                t.until("Applied 3 file change(s)" if apply else "Cancelled.")
+                t.exit()
+            if not apply:
+                self.assertEqual(snapshot(self.root), before)
+        expected = original + "- " + rule + "\r\n"
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(), expected.encode())
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn(expected.replace("\r\n", "\n").encode(), (self.root / name).read_bytes())
+        self.command("doctor")
+
     def test_piped_input_does_not_launch_wizard(self):
         result = subprocess.run([BIN], input=b"Rule.\ny\n", cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode, 0)

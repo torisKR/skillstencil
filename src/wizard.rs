@@ -49,7 +49,7 @@ fn rule_body(entered: &str) -> &str {
 }
 
 fn thematic_break(text: &str, marker: u8) -> bool {
-    matches!(marker, b'-' | b'*')
+    matches!(marker, b'-' | b'*' | b'_')
         && text
             .bytes()
             .all(|b| b == marker || matches!(b, b' ' | b'\t'))
@@ -97,14 +97,182 @@ fn shallow_list_column(text: &str, indent: usize) -> Option<usize> {
     (col <= 3).then_some(col)
 }
 
+// Extra padding after a marker is structural only through the fourth column.
+// In particular, do not equate an indented code example with plain prose.
+fn matching_item_column(text: &str, indent: usize, exact: &str, body: &str) -> Option<usize> {
+    let saved = rule_body(text);
+    if saved.len() == text.len() {
+        return None; // No unordered marker, or a thematic break.
+    }
+    let content = saved.trim_start_matches([' ', '\t']);
+    let end = indent + 1;
+    let col = after_padding(end, &text[1..text.len() - content.len()]);
+    let prose = |s: &str| s.trim_end_matches([' ', '\t']) == body;
+    // Only older wizards wrote a literal "- " before an already-marked input.
+    let legacy = indent == 0 && text.strip_prefix("- ") == Some(exact);
+    (legacy || prose(saved) || (col - end <= 4 && prose(content))).then_some(if col - end <= 4 {
+        col
+    } else {
+        end + 1
+    })
+}
+
+// Raw HTML can contain list-looking text too. Be conservative for stand-alone
+// tags not in CommonMark's block-tag table: don't count ambiguous text as a rule.
+#[derive(Clone, Copy)]
+enum HtmlEnd {
+    Blank,
+    Delimiter(&'static str),
+}
+
+impl HtmlEnd {
+    fn starts(text: &str, allow_standalone: bool) -> Option<Self> {
+        let after = text.strip_prefix('<')?;
+        if after.starts_with("!--") {
+            return None; // The scanner tracks HTML comments and their opening lines.
+        }
+        if after.starts_with("![CDATA[") {
+            return Some(Self::Delimiter("]]>"));
+        }
+        if after.starts_with('?') {
+            return Some(Self::Delimiter("?>"));
+        }
+        if after
+            .strip_prefix('!')
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_uppercase()))
+        {
+            return Some(Self::Delimiter(">"));
+        }
+        let name = after.strip_prefix('/').unwrap_or(after);
+        let n = name
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        if n == 0
+            || !name.as_bytes()[0].is_ascii_alphabetic()
+            || !(name[n..].is_empty()
+                || name[n..].starts_with([' ', '\t', '>'])
+                || name[n..].starts_with("/>"))
+        {
+            return None;
+        }
+        for (tag, end) in [
+            ("pre", "</pre>"),
+            ("script", "</script>"),
+            ("style", "</style>"),
+            ("textarea", "</textarea>"),
+        ] {
+            if !after.starts_with('/')
+                && !name[n..].starts_with("/>")
+                && name[..n].eq_ignore_ascii_case(tag)
+            {
+                return Some(Self::Delimiter(end));
+            }
+        }
+        let rest = &name[n..];
+        let block_tag = "address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul";
+        let name = &name[..n];
+        let standalone_tag = || {
+            // Type 7 only starts with a tag on its own line, not e.g.
+            // "<span>Intro</span>". Ignore quoted '>' in HTML attributes.
+            let mut quote = None;
+            for (i, ch) in rest.char_indices() {
+                if let Some(open) = quote {
+                    if ch == open {
+                        quote = None;
+                    }
+                } else if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                } else if ch == '>' {
+                    return rest[i + 1..].trim_matches([' ', '\t']).is_empty();
+                }
+            }
+            false
+        };
+        (block_tag
+            .split_ascii_whitespace()
+            .any(|tag| name.eq_ignore_ascii_case(tag))
+            || (allow_standalone && standalone_tag()))
+        .then_some(Self::Blank)
+    }
+
+    fn ends(self, text: &str) -> bool {
+        match self {
+            Self::Blank => text.is_empty(),
+            Self::Delimiter(end) => text
+                .as_bytes()
+                .windows(end.len())
+                .any(|s| s.eq_ignore_ascii_case(end.as_bytes())),
+        }
+    }
+}
+
+// A sibling list can start at any number after an existing list item. A plain
+// line at the same indentation can still be a lazy continuation of its paragraph.
+fn starts_block(text: &str, allow_standalone_tag: bool) -> bool {
+    let head = text.trim_start_matches('#');
+    let heading = (1..=6).contains(&(text.len() - head.len()))
+        && (head.is_empty() || head.starts_with([' ', '\t']));
+    heading
+        || text.starts_with('>')
+        || text.starts_with("<!--")
+        || HtmlEnd::starts(text, allow_standalone_tag).is_some()
+        || fence(text).is_some_and(|(ch, _, info)| ch == b'~' || !info.contains('\x60'))
+        || text
+            .as_bytes()
+            .first()
+            .is_some_and(|&ch| thematic_break(text, ch))
+        || rule_body(text).len() != text.len()
+        || matches!(text, "-" | "+" | "*")
+        || {
+            let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+            (1..=9).contains(&digits)
+                && text[digits..]
+                    .strip_prefix(['.', ')'])
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with([' ', '\t']))
+        }
+}
+
+// A rule qualified by a continuation or a child is not the same standalone
+// instruction as its first line. Blanks alone don't end a loose list item.
+fn whole_item(mut following: std::str::Lines<'_>, col: usize) -> bool {
+    let mut blank = false;
+    for line in &mut following {
+        let text = line.trim_start_matches([' ', '\t']);
+        if text.is_empty() {
+            blank = true;
+            continue;
+        }
+        let indent = after_padding(0, &line[..line.len() - text.len()]);
+        return indent < col && (blank || starts_block(text, true));
+    }
+    true
+}
+
 fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
+    let mut html: Option<HtmlEnd> = None;
+    let mut last_blank = true;
+    let mut root_paragraph = false;
+    let mut following = source.lines();
     let mut open = None;
-    let mut in_comment = false;
+    let mut comment_line = None;
     let mut list_col = None;
-    for line in source.lines() {
+    // A single leading UTF-8 BOM is an encoding signature, not Markdown content.
+    // Ignore it while scanning; build() still uses the untouched source for writes.
+    let markdown = source.strip_prefix('\u{feff}').unwrap_or(source);
+    for (index, line) in markdown.lines().enumerate() {
         let text = line.trim_start_matches([' ', '\t']);
         let indent = after_padding(0, &line[..line.len() - text.len()]);
         let delimiter = if indent <= 3 { fence(text) } else { None };
+        following.next();
+        let was_blank = std::mem::replace(&mut last_blank, text.is_empty());
+        let in_paragraph = std::mem::take(&mut root_paragraph);
+        if let Some(end) = html {
+            if end.ends(text) {
+                html = None;
+            }
+            continue;
+        }
         if let Some((marker, min)) = open {
             if delimiter.is_some_and(|(ch, len, tail)| {
                 ch == marker && len >= min && tail.trim_matches([' ', '\t']).is_empty()
@@ -113,16 +281,23 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
             }
             continue; // Literal code, not a saved rule.
         }
-        if in_comment {
-            in_comment = !line.contains("-->");
+        if comment_line.is_some() {
+            if line.contains("-->") {
+                comment_line = None;
+            }
             continue;
         }
         if text.is_empty() || indent > 3 || list_col.is_some_and(|col| indent >= col) {
+            // Indented text cannot interrupt an ordinary paragraph already in progress.
+            root_paragraph = in_paragraph && !text.is_empty() && list_col.is_none();
             continue;
+        }
+        if list_col.is_some() && !was_blank && !starts_block(text, true) {
+            continue; // A lazily continued list paragraph still owns its nested examples.
         }
         list_col = shallow_list_column(text, indent);
         if text.starts_with("<!--") {
-            in_comment = !text.contains("-->");
+            comment_line = (!text.contains("-->")).then_some(index + 1);
             continue;
         }
         if let Some((ch, len, tail)) = delimiter {
@@ -131,18 +306,38 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
                 continue;
             }
         }
-        // Exact legacy spelling or the normalized spelling. Never normalize
-        // existing text: nested rules can be intentional.
-        if line
-            .strip_prefix("- ")
-            .is_some_and(|s| s == exact || s == body)
+        if let Some(end) = HtmlEnd::starts(text, !in_paragraph) {
+            if !end.ends(text) {
+                html = Some(end);
+            }
+            continue;
+        }
+        root_paragraph = !starts_block(text, !in_paragraph);
+        if matching_item_column(text, indent, exact, body)
+            .is_some_and(|col| whole_item(following.clone(), col))
         {
             return Ok(true);
         }
     }
+    if let Some(end) = html {
+        let remedy = match end {
+            HtmlEnd::Blank => "add a blank line after the HTML block".to_string(),
+            HtmlEnd::Delimiter(close) => format!("close the HTML block with {close}"),
+        };
+        return Err(format!(
+            "{}: {remedy} before adding a rule. Nothing written.",
+            profile::RULES
+        ));
+    }
     if open.is_some() {
         return Err(format!(
             "{}: close the Markdown code fence before adding a rule. Nothing written.",
+            profile::RULES
+        ));
+    }
+    if let Some(line) = comment_line {
+        return Err(format!(
+            "{}:{line}: close the HTML comment with --> before adding a rule. Nothing written.",
             profile::RULES
         ));
     }
@@ -333,6 +528,66 @@ mod tests {
             answer(&mut " yes\r\n".as_bytes()).unwrap().as_deref(),
             Some("yes")
         );
+    }
+
+    #[test]
+    fn a_standalone_item_uses_marker_tab_stops_and_ignores_only_presentation() {
+        let rule = "Test the map.";
+        for saved in [
+            "*   Test the map.  ",
+            "+\t Test the map.",
+            " -\t\tTest the map.",
+            "   *\tTest the map.",
+        ] {
+            // In the third spelling the second tab advances beyond four columns.
+            let expected = !saved.starts_with(" -\t\t");
+            assert_eq!(
+                super::has_rule(saved, rule, rule),
+                Ok(expected),
+                "{saved:?}"
+            );
+        }
+        for saved in [
+            "+     Test the map.",
+            "    * Test the map.",
+            "*Test the map.",
+            "- Parent\ncontinued here\n  + Test the map.",
+            "* + Test the map.",
+            "* Test the map.\n  only on the simulator.",
+            "* Test the map.\nunless offline.",
+            "+ Test the map.\n\n  except on the simulator.",
+            "~~~\n* Test the map.\n~~~",
+            "<!-- example\n* Test the map.\n-->",
+            "<PrE>\n* Test the map.\n</pRe>",
+            "<div>\n* Test the map.\n</div>\n\n",
+            "<![CDATA[\n* Test the map.\n]]>",
+        ] {
+            assert_eq!(
+                super::has_rule(saved, "+ Test the map.", rule),
+                Ok(false),
+                "{saved:?}"
+            );
+        }
+        for saved in [
+            "* Test the map.\n2. Another item.",
+            "   + Test the map.\n# Next section",
+            "<span>Intro</span>\n* Test the map.",
+            "Follow the checklist.\n<br>\n* Test the map.",
+            "Follow the checklist.\n<span>\n* Test the map.",
+            "- Parent\n___\n  * Test the map.",
+            "- Parent\n\noutside a list\n  + Test the map.",
+        ] {
+            assert_eq!(super::has_rule(saved, rule, rule), Ok(true), "{saved:?}");
+        }
+        assert!(super::has_rule("<pre>\n* Test the map.", rule, rule).is_err());
+        assert!(super::has_rule(
+            "An ordinary paragraph.\n\n<br>\n* Test the map.",
+            rule,
+            rule
+        )
+        .is_err());
+        assert!(super::has_rule("\u{feff}<!-- unfinished\n+ Test the map.", rule, rule).is_err());
+        assert_eq!(super::has_rule("* * *", "* *", "*"), Ok(false));
     }
 
     #[test]
