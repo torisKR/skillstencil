@@ -171,7 +171,7 @@ fn run() -> Result<u8, String> {
     } else if changes == 0 {
         println!("Up to date.");
     } else if command == "doctor" {
-        println!("Drift: {changes} file(s). Run sync to preview.");
+        println!("Drift: {changes} file(s). To preview, change `doctor` to `sync` in your command (e.g. `skillstencil sync`). Keep any --root argument.");
         return Ok(1);
     } else {
         println!("Preview: {changes} change(s); nothing written. Repeat with --apply to write.");

@@ -87,7 +87,7 @@ update   CLAUDE.md
 current  .agents/skills/review-patch/SKILL.md
 current  .claude/skills/review-patch/SKILL.md
 current  .skillstencil/generated.tsv
-Drift: 2 file(s). Run sync to preview.
+Drift: 2 file(s). To preview, change `doctor` to `sync` in your command (e.g. `skillstencil sync`). Keep any --root argument.
 ```
 
 You can inspect the result without an account, API key, or model call. The temporary directory remains available at `$DEMO`.
