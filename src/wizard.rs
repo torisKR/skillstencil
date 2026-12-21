@@ -31,6 +31,124 @@ fn answer(input: &mut impl BufRead) -> Result<Option<String>, String> {
     Ok(Some(text.trim().to_owned()))
 }
 
+// A copied unordered checklist item already has a marker. Remove only that
+// marker and one separator; keep checkboxes, punctuation and further indentation.
+fn rule_body(entered: &str) -> &str {
+    let Some(body) = entered
+        .strip_prefix(['-', '*', '+'])
+        .and_then(|rest| rest.strip_prefix([' ', '\t']))
+    else {
+        return entered;
+    };
+    // A spaced thematic break such as "* * *" is not a copied list item.
+    if thematic_break(entered, entered.as_bytes()[0]) {
+        entered
+    } else {
+        body
+    }
+}
+
+fn thematic_break(text: &str, marker: u8) -> bool {
+    matches!(marker, b'-' | b'*')
+        && text
+            .bytes()
+            .all(|b| b == marker || matches!(b, b' ' | b'\t'))
+        && text.bytes().filter(|&b| b == marker).count() >= 3
+}
+
+// Recognize ordinary top-level fenced examples without rewriting their contents.
+// CommonMark: https://spec.commonmark.org/0.31.2/#fenced-code-blocks
+fn fence(text: &str) -> Option<(u8, usize, &str)> {
+    let marker = *text.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let len = text.bytes().take_while(|&b| b == marker).count();
+    (len >= 3).then_some((marker, len, &text[len..]))
+}
+
+fn after_padding(col: usize, padding: &str) -> usize {
+    padding.bytes().fold(col, |col, b| match b {
+        b'\t' => col + 4 - col % 4,
+        _ => col + 1,
+    })
+}
+
+// Only shallow list items can make a 0–3-space fence non-root. Track
+// the content column for those, rather than trying to parse nested Markdown.
+fn shallow_list_column(text: &str, indent: usize) -> Option<usize> {
+    let marker_width = match text.as_bytes() {
+        [ch @ (b'-' | b'+' | b'*'), ..] if !thematic_break(text, *ch) => 1,
+        [digit, b'.' | b')', ..] if digit.is_ascii_digit() => 2,
+        _ => return None,
+    };
+    let tail = &text[marker_width..];
+    let content = tail.trim_start_matches([' ', '\t']);
+    if !tail.is_empty() && tail.len() == content.len() {
+        return None;
+    }
+    let marker_end = indent + marker_width;
+    let col = after_padding(marker_end, &tail[..tail.len() - content.len()]);
+    let col = if content.is_empty() || col - marker_end > 4 {
+        marker_end + 1
+    } else {
+        col
+    };
+    (col <= 3).then_some(col)
+}
+
+fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
+    let mut open = None;
+    let mut in_comment = false;
+    let mut list_col = None;
+    for line in source.lines() {
+        let text = line.trim_start_matches([' ', '\t']);
+        let indent = after_padding(0, &line[..line.len() - text.len()]);
+        let delimiter = if indent <= 3 { fence(text) } else { None };
+        if let Some((marker, min)) = open {
+            if delimiter.is_some_and(|(ch, len, tail)| {
+                ch == marker && len >= min && tail.trim_matches([' ', '\t']).is_empty()
+            }) {
+                open = None;
+            }
+            continue; // Literal code, not a saved rule.
+        }
+        if in_comment {
+            in_comment = !line.contains("-->");
+            continue;
+        }
+        if text.is_empty() || indent > 3 || list_col.is_some_and(|col| indent >= col) {
+            continue;
+        }
+        list_col = shallow_list_column(text, indent);
+        if text.starts_with("<!--") {
+            in_comment = !text.contains("-->");
+            continue;
+        }
+        if let Some((ch, len, tail)) = delimiter {
+            if ch == b'~' || !tail.contains('`') {
+                open = Some((ch, len));
+                continue;
+            }
+        }
+        // Exact legacy spelling or the normalized spelling. Never normalize
+        // existing text: nested rules can be intentional.
+        if line
+            .strip_prefix("- ")
+            .is_some_and(|s| s == exact || s == body)
+        {
+            return Ok(true);
+        }
+    }
+    if open.is_some() {
+        return Err(format!(
+            "{}: close the Markdown code fence before adding a rule. Nothing written.",
+            profile::RULES
+        ));
+    }
+    Ok(false)
+}
+
 fn build(root: &Path, rule: &str) -> Result<Vec<Target>, String> {
     onboarding::check_root(root)?;
     let (old_rules, old_catalog) = profile::read_sources(root)?.unzip();
@@ -45,8 +163,11 @@ fn build(root: &Path, rule: &str) -> Result<Vec<Target>, String> {
         .unwrap_or_else(|| "# Project rules\n".into());
     if !rule.is_empty() {
         render::validate_prose(rule)?;
-        let line = format!("- {rule}");
-        if !new_rules.lines().any(|s| s == line) {
+        let body = rule_body(rule);
+        if !has_rule(&new_rules, rule, body)? {
+            if body != rule {
+                render::validate_prose(body)?;
+            }
             let nl = if new_rules.contains("\r\n") && !new_rules.replace("\r\n", "").contains('\n')
             {
                 "\r\n"
@@ -56,7 +177,8 @@ fn build(root: &Path, rule: &str) -> Result<Vec<Target>, String> {
             if !new_rules.ends_with('\n') {
                 new_rules.push_str(nl);
             }
-            new_rules.push_str(&line);
+            new_rules.push_str("- ");
+            new_rules.push_str(body);
             new_rules.push_str(nl);
         }
     }
@@ -179,7 +301,28 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::answer;
+    use super::{answer, rule_body};
+
+    #[test]
+    fn only_a_single_separated_unordered_marker_is_presentation() {
+        for (input, expected) in [
+            ("- [x] Done.", "[x] Done."),
+            ("* **Run** tests.", "**Run** tests."),
+            ("+\tRun tests.", "Run tests."),
+            ("-     keep indentation", "    keep indentation"),
+            ("- - nested item", "- nested item"),
+            ("--locked", "--locked"),
+            ("*emphasized*", "*emphasized*"),
+            ("+1 hour", "+1 hour"),
+            ("1. First step", "1. First step"),
+            ("* * *", "* * *"),
+            ("- \t- -", "- \t- -"),
+            ("* **", "* **"),
+            ("+ + +", "+ +"),
+        ] {
+            assert_eq!(rule_body(input), expected);
+        }
+    }
 
     #[test]
     fn answer_requires_a_complete_line() {
