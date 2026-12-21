@@ -86,6 +86,35 @@ class Wizard(unittest.TestCase):
         self.start(session, rule)
         session.until("[y/N]")
 
+    def test_adding_one_rule_does_not_preview_unchanged_rules_as_edits(self):
+        kept = [f"Existing rule {i:02}." for i in range(40)]
+        original = "# Project rules\n" + "".join(f"- {rule}\n" for rule in kept)
+        self.put(".skillstencil/rules.md", original)
+        self.put(".skillstencil/skills.tsv", "# No skills.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        added = "Review the saved game on a second launch."
+        for apply in (False, True):
+            with self.subTest(apply=apply), Terminal(self.root) as t:
+                self.preview(t, added)
+                rows = t.output.splitlines()
+                self.assertEqual(rows.count(("+- " + added).encode()), 3)
+                shown_as_edits = [r for r in rows if r.startswith((b"-- Existing rule", b"+- Existing rule"))]
+                self.assertEqual(shown_as_edits, [], "unchanged rules should not appear as edits")
+                self.assertEqual(sum(r.startswith(b"-<!-- skillstencil:rules:v1 ") for r in rows), 2)
+                self.assertEqual(sum(r.startswith(b"+<!-- skillstencil:rules:v1 ") for r in rows), 2)
+                self.assertEqual(snapshot(self.root), before)
+                t.send("y\n" if apply else "\n")
+                t.until("Applied 3 file change(s)" if apply else "Cancelled.")
+                t.exit()
+            if not apply:
+                self.assertEqual(snapshot(self.root), before)
+        expected = original + f"- {added}\n"
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_text(), expected)
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn(expected, (self.root / name).read_text())
+        self.command("doctor")
+
     def test_first_run_enter_no_eof_and_interrupt_write_nothing(self):
         for cancel in ("\n", "n\n", "maybe\n", "\x04", None):
             with self.subTest(cancel=cancel), Terminal(self.root) as t:
