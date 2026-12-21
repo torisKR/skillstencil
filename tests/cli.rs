@@ -840,3 +840,48 @@ fn no_args_without_a_terminal_still_prints_help_and_writes_nothing() {
         .contains("Usage: skillstencil"));
     assert_eq!(fs::read_dir(&repo.0).unwrap().count(), 0);
 }
+
+#[test]
+fn init_guides_the_first_sync_without_reporting_agent_files_current() {
+    let r = Repo::new();
+    let init = |apply| String::from_utf8(r.cli("init", apply, 0).stdout).unwrap();
+
+    let preview = init(false);
+    assert!(preview.contains("nothing written"));
+    assert!(!preview.contains("Next:"));
+    assert!(!r.exists(".skillstencil"));
+
+    let applied = init(true);
+    let present = init(false);
+    assert!(present.contains("No starter files to create."));
+    assert!(!present.contains("Up to date."));
+    for output in [applied, present, init(true)] {
+        assert!(output.contains("editable .skillstencil/ sources only"));
+        let next = output.lines().last().unwrap();
+        assert!(next.contains("skillstencil sync"), "{next}");
+        assert!(next.contains("AGENTS.md and CLAUDE.md"), "{next}");
+        assert!(
+            next.contains("--root") && next.contains("omit --apply"),
+            "{next}"
+        );
+    }
+    assert!(!r.exists("AGENTS.md") && !r.exists("CLAUDE.md"));
+    assert!(!r.exists(".skillstencil/generated.tsv"));
+    let sync = String::from_utf8(r.cli("sync", false, 0).stdout).unwrap();
+    assert!(sync.contains("AGENTS.md") && sync.contains("CLAUDE.md"));
+    assert!(sync.contains("nothing written"));
+    assert!(!r.exists("AGENTS.md") && !r.exists("CLAUDE.md"));
+}
+
+#[test]
+fn init_status_stays_neutral_if_agent_files_exist_but_are_outdated() {
+    let r = Repo::synced();
+    let old = r.get("AGENTS.md");
+    r.put(SOURCE, "변경된 규칙을 검토합니다.\n");
+    let output = String::from_utf8(r.cli("init", false, 0).stdout).unwrap();
+    assert!(output.contains("No starter files to create.") && !output.contains("Up to date."));
+    assert!(output.contains("skillstencil sync"));
+    assert_eq!(r.get("AGENTS.md"), old);
+    assert_eq!(r.get("CLAUDE.md"), old);
+    r.cli("doctor", false, 1);
+}

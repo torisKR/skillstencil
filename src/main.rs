@@ -223,12 +223,20 @@ fn run() -> Result<u8, String> {
         }
         println!("Applied {changes} file change(s).");
     } else if changes == 0 {
-        println!("Up to date.");
+        if command == "init" {
+            println!("No starter files to create.");
+        } else {
+            println!("Up to date.");
+        }
     } else if command == "doctor" {
         println!("Drift: {changes} file(s). To preview, change `doctor` to `sync` in your command (e.g. `skillstencil sync`). Keep any --root argument.");
         return Ok(1);
     } else {
         println!("Preview: {changes} change(s); nothing written. Repeat with --apply to write.");
+    }
+    if command == "init" && (apply || changes == 0) {
+        println!("Init prepares editable .skillstencil/ sources only.");
+        println!("Next: run skillstencil sync to preview AGENTS.md and CLAUDE.md. Keep any --root argument and omit --apply.");
     }
     if command == "connect" && (apply || changes == 0) {
         println!("Start a message in your agent session for this project:");
