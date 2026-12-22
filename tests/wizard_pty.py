@@ -755,6 +755,42 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.assertEqual(snapshot(self.root), saved)
 
+    def test_root_rule_after_atx_list_item_and_outside_paragraph_is_reused(self):
+        original = "- # Example heading\nOrdinary text outside the list.\n  * Run tests.\n"
+        self.put(".skillstencil/rules.md", original)
+        self.put(".skillstencil/skills.tsv", "# No skills.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.start(t, "Run tests.")
+            t.until("Already up to date.")
+            self.assertNotIn(b"Preview:", t.output)
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_atx_list_item_keeps_its_children_and_lazy_paragraphs(self):
+        for prefix in (
+            "- # Example heading\n",
+            "- # Example heading\n  An indented paragraph.\nA lazy continuation.\n",
+            "- An ordinary paragraph.\nA lazy continuation.\n",
+            "- #Not a heading.\nA lazy continuation.\n",
+            "- ####### Too many hashes.\nA lazy continuation.\n",
+        ):
+            with self.subTest(prefix=prefix):
+                original = prefix + "  * Run tests.\n"
+                self.put(".skillstencil/rules.md", original)
+                self.put(".skillstencil/skills.tsv", "# No skills.\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.preview(t, "Run tests.")
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("yes\n")
+                    t.until("Applied 3 file change(s)")
+                    t.exit()
+                self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(),
+                                 (original + "- Run tests.\n").encode())
+
     def test_non_rules_do_not_suppress_preview_or_addition(self):
         rule = "Record the device."
         # Each spelling is visible here only as an example, not as a root item.
