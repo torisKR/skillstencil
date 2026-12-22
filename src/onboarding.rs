@@ -8,7 +8,6 @@ use std::{
 
 const CODEX: &str = ".agents/skills/skillstencil-setup/SKILL.md";
 const CODEX_META: &str = ".agents/skills/skillstencil-setup/agents/openai.yaml";
-const LEGACY_CLAUDE: &str = ".claude/commands/skillstencil-setup.md";
 const CLAUDE: &str = ".claude/skills/skillstencil-setup/SKILL.md";
 const SKILL: &str = include_str!("onboarding/SKILL.md");
 const CODEX_POLICY: &str =
@@ -104,14 +103,7 @@ pub fn check_root(requested: &Path) -> Result<(), String> {
 }
 
 pub fn connect(root: &Path) -> Result<Vec<Target>, String> {
-    // Claude Code gives skills precedence over legacy project commands of the
-    // same name. Do not mask one, and never read its command text.
-    let legacy = fs_guard::validate(root, LEGACY_CLAUDE)?;
-    match fs::symlink_metadata(legacy) {
-        Ok(_) => return Err(format!("{LEGACY_CLAUDE}: a same-named project command already exists. SkillStencil leaves it untouched.")),
-        Err(e) if e.kind() == ErrorKind::NotFound => (),
-        Err(e) => return Err(format!("{LEGACY_CLAUDE}: {e}")),
-    }
+    crate::adapters::refuse_legacy_claude_command(root, "skillstencil-setup")?;
 
     // Validate all directories and destinations before adopting any bundled file.
     let codex = fs_guard::validate(root, CODEX)?;
