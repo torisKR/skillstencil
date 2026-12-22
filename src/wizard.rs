@@ -230,13 +230,36 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
     )?;
     let existing = profile::read_sources(root)?.is_some();
     show(&mut out, format_args!("Rules are saved as project files. Do not paste credentials.\nWhat should both agents do? Example: List the tests you ran.\nRule (one line; Enter to {}): ", if existing { "keep current rules" } else { "cancel" }))?;
-    let rule = answer(&mut input)?;
-    if rule.is_none() || (!existing && rule.as_deref() == Some("")) {
-        show(&mut out, format_args!("Cancelled. Nothing written.\n"))?;
-        return Ok(0);
+    let mut draft = answer(&mut input)?.filter(|s| existing || !s.is_empty());
+    while let Some(rule) = draft {
+        match review_rule(root, &rule, &mut input, &mut out)? {
+            Review::Finished => return Ok(0),
+            Review::Edit => {
+                show(
+                    &mut out,
+                    format_args!("Draft discarded. Nothing written.\nReplacement rule (one line; Enter to cancel): "),
+                )?;
+                // A blank replacement cancels, even if the project has pending sync changes.
+                draft = answer(&mut input)?.filter(|s| !s.is_empty());
+            }
+        }
     }
-    let rule = rule.unwrap();
-    let plan = build(root, &rule)?;
+    show(&mut out, format_args!("Cancelled. Nothing written.\n"))?;
+    Ok(0)
+}
+
+enum Review {
+    Finished,
+    Edit,
+}
+
+fn review_rule(
+    root: &Path,
+    rule: &str,
+    mut input: impl BufRead,
+    mut out: impl Write,
+) -> Result<Review, String> {
+    let plan = build(root, rule)?;
     let changes: Vec<_> = plan
         .iter()
         .filter(|t| t.old.as_ref() != Some(&t.new))
@@ -249,7 +272,7 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
             &mut out,
             format_args!("Already up to date. Nothing written.\n"),
         )?;
-        return Ok(0);
+        return Ok(Review::Finished);
     }
     show(
         &mut out,
@@ -269,7 +292,10 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
         )?;
         diff(&mut out, t.old.as_deref().unwrap_or(""), &t.new).map_err(|e| e.to_string())?;
     }
-    if !existing {
+    if changes
+        .iter()
+        .any(|t| t.path == profile::RULES && t.old.is_none())
+    {
         show(
             &mut out,
             format_args!(
@@ -282,16 +308,20 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
     show_notes(&mut out)?;
     show(
         &mut out,
-        format_args!("\nApply these changes to this project? [y/N] "),
+        format_args!(
+            "\nType e to edit the rule, or press Enter to cancel.\nApply these changes to this project? [y/N] "
+        ),
     )?;
-    let yes = answer(&mut input)?
-        .is_some_and(|s| s.eq_ignore_ascii_case("y") || s.eq_ignore_ascii_case("yes"));
-    if !yes {
+    let choice = answer(&mut input)?.unwrap_or_default();
+    if choice.eq_ignore_ascii_case("e") || choice.eq_ignore_ascii_case("edit") {
+        return Ok(Review::Edit);
+    }
+    if !choice.eq_ignore_ascii_case("y") && !choice.eq_ignore_ascii_case("yes") {
         show(&mut out, format_args!("Cancelled. Nothing written.\n"))?;
-        return Ok(0);
+        return Ok(Review::Finished);
     }
     // Recheck all inputs, sidecars and destinations, not just the next file to write.
-    if build(root, &rule)? != plan {
+    if build(root, rule)? != plan {
         return Err(
             "project changed since preview; run skillstencil again. Nothing written".into(),
         );
@@ -307,7 +337,7 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
             changes.len()
         ),
     )?;
-    Ok(0)
+    Ok(Review::Finished)
 }
 
 #[cfg(test)]

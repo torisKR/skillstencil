@@ -115,6 +115,59 @@ class Wizard(unittest.TestCase):
             self.assertIn(expected, (self.root / name).read_text())
         self.command("doctor")
 
+    def test_edit_replaces_the_draft_and_requires_a_fresh_confirmation(self):
+        self.put("AGENTS.md", "Handwritten project notes.\n")
+        original = snapshot(self.root)
+        first, second, last = "List the pests.", "List the rests.", "실행한 테스트를 기록하세요."
+        with Terminal(self.root) as t:
+            self.preview(t, first)
+            for command, discarded, replacement in (("e", first, second), ("EdIt", second, last)):
+                self.assertIn(b"e to edit", t.output)
+                self.assertEqual(snapshot(self.root), original)
+                t.output = b""
+                t.send(command + "\n")
+                t.until("Replacement rule (one line; Enter to cancel):")
+                self.assertEqual(snapshot(self.root), original)
+                t.output = b""
+                t.send(replacement + "\n")
+                t.until("[y/N]")
+                rows = t.output.splitlines()
+                self.assertEqual(rows.count(("+- " + replacement).encode()), 3)
+                self.assertNotIn(discarded.encode(), t.output)
+                self.assertEqual(snapshot(self.root), original)
+            t.send("YES\n")
+            t.until("Applied 5 file change(s)")
+            t.exit()
+        for rel in (".skillstencil/rules.md", "AGENTS.md", "CLAUDE.md"):
+            saved = (self.root / rel).read_text()
+            self.assertIn("- " + last, saved.splitlines())
+            self.assertNotIn(first, saved)
+            self.assertNotIn(second, saved)
+        self.assertTrue((self.root / "AGENTS.md").read_bytes().startswith(original[Path("AGENTS.md")]))
+        self.command("doctor")
+
+    def test_cancel_while_replacing_never_syncs_existing_drift(self):
+        self.command("init", "--apply")
+        self.command("sync", "--apply")
+        self.put(".skillstencil/rules.md", "Keep this manual change unsynced.\n")
+        original = snapshot(self.root)
+        for stage, cancellation in (("replacement", "\n"), ("replacement", "\x04"),
+                                    ("preview", "\n"), ("preview", "maybe\n"),
+                                    ("preview", "\x04")):
+            with self.subTest(stage=stage, cancellation=cancellation), Terminal(self.root) as t:
+                self.preview(t, "")
+                t.send("edit\n")
+                t.until("Replacement rule (one line; Enter to cancel):")
+                if stage == "preview":
+                    t.output = b""
+                    t.send("List the changes tested.\n")
+                    t.until("[y/N]")
+                self.assertEqual(snapshot(self.root), original)
+                t.send(cancellation)
+                t.until("Cancelled.")
+                t.exit()
+                self.assertEqual(snapshot(self.root), original)
+
     def test_first_run_enter_no_eof_and_interrupt_write_nothing(self):
         for cancel in ("\n", "n\n", "maybe\n", "\x04", None):
             with self.subTest(cancel=cancel), Terminal(self.root) as t:
