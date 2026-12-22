@@ -283,6 +283,22 @@ fn comment_after_line(text: &str, opened: usize, line: usize) -> Result<Option<u
     Ok(None)
 }
 
+// Called only after a column-zero unordered prose item with a two-space
+// content column. Its immediate child can start a raw HTML block within
+// three more spaces; four cannot interrupt the item's paragraph. Stay
+// out of less certain cases with any later nonblank lines.
+fn terminal_child_comment(mut following: std::str::Lines<'_>) -> bool {
+    let Some(line) = following.next() else {
+        return false;
+    };
+    let text = line.trim_start_matches(' ');
+    (2..=5).contains(&(line.len() - text.len()))
+        && text.starts_with("<!--")
+        && !text.contains("-->")
+        && !text.contains("--!>")
+        && following.all(|line| line.trim_matches([' ', '\t']).is_empty())
+}
+
 fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
     let mut html: Option<HtmlEnd> = None;
     let mut last_blank = true;
@@ -348,6 +364,21 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
                 html = Some(end);
             }
             continue;
+        }
+        // A new root bullet ends the Markdown list item, but it does not
+        // close the child's raw comment in the rendered HTML.
+        if indent == 0
+            && text
+                .strip_prefix(['-', '+', '*'])
+                .and_then(|tail| tail.strip_prefix(' '))
+                .is_some_and(|prose| prose.starts_with(char::is_alphabetic))
+            && terminal_child_comment(following.clone())
+        {
+            let line = index + 2;
+            return Err(format!(
+                "{}:{line}: close the nested HTML comment with --> on the same line before adding a rule. Nothing written.",
+                profile::RULES
+            ));
         }
         root_paragraph = !starts_block(text, !in_paragraph);
         if matching_item_column(text, indent, exact, body)
@@ -594,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unclosed_top_level_comment_blocks_appending() {
+    fn root_comments_distinguish_raw_blocks_from_literal_examples() {
         let rule = "Test the map.";
         for note in [
             "<!-- closed here -->",
@@ -605,7 +636,6 @@ mod tests {
             "   ~~~~\n<!-- literal example\n   ~~~~",
             "    <!-- indented code",
             r"\<!-- escaped marker",
-            "- A parent list item\n  <!-- nested note",
         ] {
             assert_eq!(has_rule(note, rule, rule), Ok(false), "{note:?}");
         }
@@ -623,6 +653,30 @@ mod tests {
             assert!(error.starts_with(".skillstencil/rules.md:4:"));
             assert!(error.contains("close the HTML comment with -->"));
         }
+    }
+
+    #[test]
+    fn terminal_raw_child_of_plain_unordered_item_blocks_append() {
+        let rule = "Test the map.";
+        for marker in ['-', '+', '*'] {
+            for indent in 2..=5 {
+                let draft = format!(
+                    "{marker} Existing task.\n{}<!-- note\n \t\n",
+                    " ".repeat(indent)
+                );
+                let error = has_rule(&draft, rule, rule).unwrap_err();
+                assert!(
+                    error.starts_with(".skillstencil/rules.md:2: close the nested HTML comment"),
+                    "{draft:?}: {error}"
+                );
+            }
+        }
+
+        let already_saved = "- Test the map.\n# Notes\n- Existing task.\n  <!-- note";
+        assert_eq!(has_rule(already_saved, rule, rule), Ok(true));
+        let root_fence = "```md\n- Not a list.\n  <!-- literal";
+        let error = has_rule(root_fence, rule, rule).unwrap_err();
+        assert!(error.contains("close the Markdown code fence"), "{error}");
     }
 
     #[test]

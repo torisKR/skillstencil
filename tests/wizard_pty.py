@@ -495,6 +495,83 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.assertEqual(snapshot(self.root), applied)
 
+    def test_unfinished_terminal_child_comment_blocks_append_then_recovers(self):
+        private = "EDITOR_NOTE_NOT_FOR_TERMINAL"
+        rule = "Record the device you tested."
+        cases = (("# Notes\n- Existing task.\n  <!-- ", "\n", "", 3),
+                 ("\ufeff+ 기존 규칙.\r\n     <!-- ", "\r\n", "\r\n\r\n", 2))
+        rules = self.root / ".skillstencil/rules.md"
+        for prefix, nl, trailing, line in cases:
+            with self.subTest(line=line, newline=nl):
+                start = prefix + private
+                self.put(".skillstencil/rules.md", start + trailing)
+                self.put(".skillstencil/skills.tsv", "# No skills." + nl)
+                self.command("sync", "--apply")
+                broken = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, rule)
+                    t.until("Nothing written.")
+                    error = f".skillstencil/rules.md:{line}: close the nested HTML comment with -->"
+                    self.assertIn(error.encode(), t.output)
+                    self.assertNotIn(private.encode(), t.output)
+                    self.assertNotIn(b"Preview:", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    t.exit(2)
+                self.assertEqual(snapshot(self.root), broken)
+
+                # Close the note on its own line without touching the existing item.
+                fixed = start + " -->" + (trailing or nl)
+                self.put(".skillstencil/rules.md", fixed)
+                before = snapshot(self.root)
+                for apply in (False, True):
+                    with Terminal(self.root) as t:
+                        self.preview(t, rule)
+                        self.assertEqual(snapshot(self.root), before)
+                        t.send("y\n" if apply else "\n")
+                        t.until("Applied 3 file change(s)" if apply else "Cancelled.")
+                        t.exit()
+                    if not apply:
+                        self.assertEqual(snapshot(self.root), before)
+                expected = fixed + "- " + rule + nl
+                self.assertEqual(rules.read_bytes(), expected.encode())
+                for name in ("AGENTS.md", "CLAUDE.md"):
+                    self.assertIn(expected.replace("\r\n", "\n").encode(),
+                                  (self.root / name).read_bytes())
+                self.command("doctor")
+                saved = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, rule)
+                    t.until("Already up to date.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), saved)
+
+    def test_literal_or_closed_child_comments_do_not_block_append(self):
+        cases = (
+            "- Existing task.\n      <!-- not a raw block\n",
+            "- Existing task.\n\n      <!-- literal indented code\n",
+            "-     Literal indented code\n      <!-- literal\n",
+            "- ```md\n  <!-- literal in a fenced child\n",
+            "- Existing task.\n  ```md\n  <!-- literal in a fenced child\n  ```\n",
+            "```md\n- Not a Markdown list.\n  <!-- literal in a root fence\n```\n",
+            "- Existing task.\n  <!-- closed -->\n",
+            "- Existing task.\n  <!-- closed across\n  lines -->\n",
+            "- Existing task.\n  <!-->\n",
+            "- Existing task.\n  <!-- closed --!>\n",
+        )
+        self.put(".skillstencil/skills.tsv", "# No skills.\n")
+        for original in cases:
+            with self.subTest(original=original):
+                self.put(".skillstencil/rules.md", original)
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.preview(t, "Report skipped tests.")
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("\n")
+                    t.until("Cancelled.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), before)
+
     def test_adjacent_comment_reopen_blocks_writes_until_manually_closed(self):
         private = "EDITOR_NOTE_NOT_FOR_TERMINAL"
         rule = "Record the device you tested."
