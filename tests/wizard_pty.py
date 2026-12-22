@@ -405,6 +405,74 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.assertEqual(snapshot(self.root), applied)
 
+    def test_adjacent_comment_reopen_blocks_writes_until_manually_closed(self):
+        private = "EDITOR_NOTE_NOT_FOR_TERMINAL"
+        rule = "Record the device you tested."
+        cases = (("# Notes\n<!-- first note -->\t<!-- ", "\n", 2),
+                 ("\ufeff# Notes\r\n<!-- first note\r\nContinued.\r\n"
+                  "  --> <!-- closed note -->\t<!-- ", "\r\n", 4))
+        for prefix, nl, line in cases:
+            with self.subTest(line=line, newline=nl):
+                original = prefix + private + nl + "Still drafting."
+                self.put(".skillstencil/rules.md", original)
+                self.put(".skillstencil/skills.tsv", "# No skills." + nl)
+                self.command("sync", "--apply")
+                broken = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, rule)
+                    t.until("Nothing written.")
+                    error = f".skillstencil/rules.md:{line}: close the HTML comment with -->"
+                    self.assertIn(error.encode(), t.output)
+                    self.assertNotIn(private.encode(), t.output)
+                    self.assertNotIn(b"Preview:", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    t.exit(2)
+                self.assertEqual(snapshot(self.root), broken)
+
+                # The wizard only resumes after the author closes the new note.
+                fixed = original + nl + "-->" + nl
+                self.put(".skillstencil/rules.md", fixed)
+                before = snapshot(self.root)
+                for apply in (False, True):
+                    with Terminal(self.root) as t:
+                        self.preview(t, rule)
+                        self.assertEqual(snapshot(self.root), before)
+                        t.send("y\n" if apply else "\n")
+                        t.until("Applied 3 file change(s)" if apply else "Cancelled.")
+                        t.exit()
+                    if not apply:
+                        self.assertEqual(snapshot(self.root), before)
+                expected = fixed + "- " + rule + nl
+                self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(),
+                                 expected.encode())
+                for name in ("AGENTS.md", "CLAUDE.md"):
+                    expected_lines = expected.replace("\r\n", "\n").encode()
+                    self.assertIn(expected_lines, (self.root / name).read_bytes())
+                self.command("doctor")
+                applied = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.start(t, rule)
+                    t.until("Already up to date.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), applied)
+
+    def test_closed_adjacent_comments_and_comment_like_attributes_allow_preview(self):
+        cases = ("<!-- first --><!-- second --> <!-- third -->",
+                 '<!-- note --> <span title="<!-- literal">Text</span>')
+        self.put(".skillstencil/skills.tsv", "# No skills.\n")
+        for comments in cases:
+            with self.subTest(comments=comments):
+                self.put(".skillstencil/rules.md", "# Notes\n" + comments + "\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    self.preview(t, "Report skipped tests.")
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("\n")
+                    t.until("Cancelled.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), before)
+
     def test_bom_prefixed_first_line_unfinished_comment_preserves_source_bytes(self):
         note = "\ufeff<!-- scratch notes\r\n"
         self.put(".skillstencil/rules.md", note)
