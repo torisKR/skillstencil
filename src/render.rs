@@ -83,7 +83,13 @@ pub fn skill(
             .rsplit_once(STAMP)
             .ok_or("unmanaged skill already exists")?;
         if previous.contains(TAG) || last != format!("{} -->\n", checksum(previous)) {
-            return Err("managed skill changed; reconcile edits with the source first".into());
+            return Err(format!(
+                "managed skill changed.\n\
+                 Move this edited SKILL.md outside its skill folder to keep a backup.\n\
+                 Copy any body edits you want into .skillstencil/skills/{name}.md; \
+                 update its description in .skillstencil/skills.tsv if needed.\n\
+                 Then preview with skillstencil sync from the same directory as before. Keep any --root argument."
+            ));
         }
     }
     // Wrapping in single quotes and doubling internal quotes keeps descriptions scalar YAML.

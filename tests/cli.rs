@@ -364,6 +364,83 @@ fn manually_edited_skills_conflict() {
 }
 
 #[test]
+fn edited_generated_skill_explains_a_recoverable_preview_for_each_agent() {
+    let body = ".skillstencil/skills/ship-notes.md";
+    for (edited_agent, other_agent) in [(".agents", ".claude"), (".claude", ".agents")] {
+        let r = Repo::new();
+        let dest = format!("{edited_agent}/skills/ship-notes/SKILL.md");
+        let other = format!("{other_agent}/skills/ship-notes/SKILL.md");
+        r.put(SOURCE, "Check the release.\n");
+        r.put(LIST, "ship-notes\tWrite notes.\n");
+        r.put(body, "List changes.\n");
+        r.cli("sync", true, 0);
+        let original = r.get(&other);
+        let edited = original
+            .replace("Write notes.", "Write release notes.")
+            .replace("List changes.", "List tested changes.");
+        r.put(&dest, &edited);
+
+        // Updating the editable inputs alone does not resolve the edited generated copy.
+        r.put(body, "List tested changes.\n");
+        r.put(LIST, "ship-notes\tWrite release notes.\n");
+        let from_parent = |command| {
+            Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+                .current_dir(r.0.parent().unwrap())
+                .args([command, "--root"])
+                .arg(r.0.file_name().unwrap())
+                .output()
+                .unwrap()
+        };
+        for (command, apply) in [("doctor", false), ("sync", false), ("sync", true)] {
+            let result = if command == "doctor" {
+                // A --root path is relative to the original working directory.
+                let result = from_parent(command);
+                assert_eq!(result.status.code(), Some(2));
+                result
+            } else {
+                r.cli(command, apply, 2)
+            };
+            let hint = String::from_utf8(result.stderr).unwrap();
+            for part in [
+                &dest,
+                body,
+                LIST,
+                "backup",
+                "outside",
+                "skillstencil sync from the same directory as before",
+                "Keep any --root argument",
+            ] {
+                assert!(hint.contains(part), "missing {part:?} in {hint:?}");
+            }
+            assert!(!hint.contains("List tested changes."));
+            assert_eq!(r.get(&dest), edited);
+            assert_eq!(r.get(&other), original);
+        }
+
+        // Follow the hint. Retain the handwritten file and preview before any write.
+        let backup = "kept-skill.md";
+        fs::rename(r.0.join(&dest), r.0.join(backup)).unwrap();
+        r.cli("doctor", false, 1);
+        let preview = from_parent("sync");
+        assert!(
+            preview.status.success(),
+            "relative --root preview failed: {:?}",
+            String::from_utf8_lossy(&preview.stderr)
+        );
+        assert!(!r.exists(&dest));
+        assert_eq!(r.get(&other), original);
+        assert_eq!(r.get(backup), edited);
+        r.cli("sync", true, 0);
+        r.cli("doctor", false, 0);
+        let regenerated = r.get(&dest);
+        assert!(regenerated.contains("description: 'Write release notes.'"));
+        assert!(regenerated.contains("List tested changes."));
+        assert_eq!(regenerated, r.get(&other));
+        assert_eq!(r.get(backup), edited);
+    }
+}
+
+#[test]
 fn input_allowlist_ignores_unlisted_files_and_rejects_bad_ids() {
     let r = Repo::init();
     r.put(
