@@ -283,16 +283,15 @@ fn comment_after_line(text: &str, opened: usize, line: usize) -> Result<Option<u
     Ok(None)
 }
 
-// Called only after a column-zero unordered prose item with a two-space
-// content column. Its immediate child can start a raw HTML block within
-// three more spaces; four cannot interrupt the item's paragraph. Stay
-// out of less certain cases with any later nonblank lines.
-fn terminal_child_comment(mut following: std::str::Lines<'_>) -> bool {
+// Only check the immediate child after a column-zero unordered prose
+// item. Raw HTML can interrupt the item's paragraph up to three columns
+// past its two-space content column. Stay out of cases with later text.
+fn terminal_child_comment(mut following: std::str::Lines<'_>, max_indent: usize) -> bool {
     let Some(line) = following.next() else {
         return false;
     };
     let text = line.trim_start_matches(' ');
-    (2..=5).contains(&(line.len() - text.len()))
+    (2..=max_indent).contains(&(line.len() - text.len()))
         && text.starts_with("<!--")
         && !text.contains("-->")
         && !text.contains("--!>")
@@ -366,17 +365,25 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
             continue;
         }
         // A new root bullet ends the Markdown list item, but it does not
-        // close the child's raw comment in the rendered HTML.
+        // close the child's raw comment in the rendered HTML. After the
+        // generated header, a source BOM is plain text before the first
+        // bullet, so only root indentation (up to three spaces) is raw there.
+        let max_child_indent = if index == 0 && source.starts_with('\u{feff}') {
+            3
+        } else {
+            5
+        };
         if indent == 0
             && text
                 .strip_prefix(['-', '+', '*'])
                 .and_then(|tail| tail.strip_prefix(' '))
                 .is_some_and(|prose| prose.starts_with(char::is_alphabetic))
-            && terminal_child_comment(following.clone())
+            && terminal_child_comment(following.clone(), max_child_indent)
         {
             let line = index + 2;
             return Err(format!(
-                "{}:{line}: close the nested HTML comment with --> on the same line before adding a rule. Nothing written.",
+                "{}:{line}: close the nested HTML comment with --> on the same line \
+                 before adding a rule. Nothing written.",
                 profile::RULES
             ));
         }
@@ -669,6 +676,14 @@ mod tests {
                     error.starts_with(".skillstencil/rules.md:2: close the nested HTML comment"),
                     "{draft:?}: {error}"
                 );
+                let prefixed = has_rule(&format!("\u{feff}{draft}"), rule, rule);
+                if indent <= 3 {
+                    assert!(prefixed
+                        .unwrap_err()
+                        .starts_with(".skillstencil/rules.md:2:"));
+                } else {
+                    assert_eq!(prefixed, Ok(false), "{draft:?} with a leading BOM");
+                }
             }
         }
 
