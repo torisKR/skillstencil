@@ -408,29 +408,40 @@ class Wizard(unittest.TestCase):
     def test_adjacent_comment_reopen_blocks_writes_until_manually_closed(self):
         private = "EDITOR_NOTE_NOT_FOR_TERMINAL"
         rule = "Record the device you tested."
-        cases = (("# Notes\n<!-- first note -->\t<!-- ", "\n", 2),
+        cases = (("# Notes\n<!-- first note -->\t<!-- ", "\n", 2, True),
                  ("\ufeff# Notes\r\n<!-- first note\r\nContinued.\r\n"
-                  "  --> <!-- closed note -->\t<!-- ", "\r\n", 4))
-        for prefix, nl, line in cases:
+                  "  --> <!-- closed note -->\t<!-- ", "\r\n", 4, False))
+        for prefix, nl, line, close_inline in cases:
             with self.subTest(line=line, newline=nl):
-                original = prefix + private + nl + "Still drafting."
+                comment_body = private if close_inline else private + nl + "Still drafting."
+                original = prefix + comment_body
                 self.put(".skillstencil/rules.md", original)
                 self.put(".skillstencil/skills.tsv", "# No skills." + nl)
                 self.command("sync", "--apply")
-                broken = snapshot(self.root)
-                with Terminal(self.root) as t:
-                    self.start(t, rule)
-                    t.until("Nothing written.")
-                    error = f".skillstencil/rules.md:{line}: close the HTML comment with -->"
-                    self.assertIn(error.encode(), t.output)
-                    self.assertNotIn(private.encode(), t.output)
-                    self.assertNotIn(b"Preview:", t.output)
-                    self.assertNotIn(b"[y/N]", t.output)
-                    t.exit(2)
-                self.assertEqual(snapshot(self.root), broken)
+                # After the first block's close, Markdown may escape a later bare
+                # "-->" even though it would close an ordinary raw comment block.
+                for broken_source in (original, original + nl + "-->" + nl):
+                    self.put(".skillstencil/rules.md", broken_source)
+                    broken = snapshot(self.root)
+                    with Terminal(self.root) as t:
+                        self.start(t, rule)
+                        t.until("Nothing written.")
+                        self.assertIn(f".skillstencil/rules.md:{line}:".encode(), t.output)
+                        self.assertIn(b"close the reopened HTML comment with --> on the same line",
+                                      t.output)
+                        self.assertNotIn(private.encode(), t.output)
+                        self.assertNotIn(b"Preview:", t.output)
+                        self.assertNotIn(b"[y/N]", t.output)
+                        t.exit(2)
+                    self.assertEqual(snapshot(self.root), broken)
 
-                # The wizard only resumes after the author closes the new note.
-                fixed = original + nl + "-->" + nl
+                # Close a one-line note inline, or start a separate Markdown
+                # comment block to preserve the contents of a multiline note.
+                if close_inline:
+                    fixed = original + " -->" + nl
+                else:
+                    fixed = (prefix.removesuffix("<!-- ") + nl + "<!-- " + comment_body
+                             + nl + "-->" + nl)
                 self.put(".skillstencil/rules.md", fixed)
                 before = snapshot(self.root)
                 for apply in (False, True):
