@@ -483,17 +483,22 @@ fn review_rule(
         show(
             &mut out,
             format_args!(
-                "\nYour shared rule: {rules} (source) -> AGENTS.md (Codex) and CLAUDE.md (Claude Code).\n\
-                 The two .tsv files track skills; no skills are installed by this first step.\n",
+                "\nEdit: {rules}\n\
+                 For Codex: AGENTS.md\n\
+                 For Claude Code: CLAUDE.md\n\
+                 Two .tsv files list skills.\n\
+                 This step installs no skills.\n",
                 rules = profile::RULES
             ),
         )?;
     }
     show_notes(&mut out)?;
+    let count = changes.len();
+    let files = if count == 1 { "file" } else { "files" };
     show(
         &mut out,
         format_args!(
-            "\nType e to edit the rule, or press Enter to cancel.\nApply these changes to this project? [y/N] "
+            "\nNew draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
         ),
     )?;
     let choice = answer(&mut input)?.unwrap_or_default();
