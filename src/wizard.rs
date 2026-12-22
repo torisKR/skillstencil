@@ -553,9 +553,11 @@ fn review_rule(
     show(
         &mut out,
         format_args!(
-            "Applied {} file change(s). Shared rules are saved in AGENTS.md and CLAUDE.md.\n\
-             To add another rule, reopen the wizard in this project folder.\n",
-            changes.len()
+            "Applied {} file change(s). Shared rules are synced to the managed sections of AGENTS.md and CLAUDE.md.\n\
+             To add another rule, reopen the wizard in this project folder.\n\
+             To change a saved rule, edit {rules}. Reopen the wizard here and press Enter at the rule prompt to preview.\n",
+            changes.len(),
+            rules = profile::RULES
         ),
     )?;
     Ok(Review::Finished)
