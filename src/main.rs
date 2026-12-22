@@ -162,9 +162,17 @@ fn run() -> Result<u8, String> {
         match arg.to_str() {
             Some("--apply") if !apply && can_apply => apply = true,
             Some("--root") if dir.is_none() => {
-                dir = Some(PathBuf::from(
-                    args.next().ok_or("--root needs a directory")?,
-                ))
+                let value = args
+                    .next()
+                    .filter(|arg| {
+                        !arg.is_empty()
+                            && !matches!(arg.to_str(), Some("--root" | "--apply" | "--help" | "-h"))
+                    })
+                    .ok_or(
+                        "--root needs a directory (e.g. --root ./project). \
+                         For a folder named like an option, use a path like ./--apply.",
+                    )?;
+                dir = Some(PathBuf::from(value));
             }
             Some("--help" | "-h") => {
                 print_subcommand_help(command, can_apply);
