@@ -283,15 +283,16 @@ fn comment_after_line(text: &str, opened: usize, line: usize) -> Result<Option<u
     Ok(None)
 }
 
-// Only check the immediate child after a column-zero unordered prose
-// item. Raw HTML can interrupt the item's paragraph up to three columns
-// past its two-space content column. Stay out of cases with later text.
-fn terminal_child_comment(mut following: std::str::Lines<'_>, max_indent: usize) -> bool {
+// Only check the immediate child after a simple column-zero prose item.
+// Raw HTML can interrupt the root paragraph (up to three spaces) or
+// the item's paragraph (up to three spaces beyond its content column).
+fn terminal_child_comment(mut following: std::str::Lines<'_>, content_col: Option<usize>) -> bool {
     let Some(line) = following.next() else {
         return false;
     };
     let text = line.trim_start_matches(' ');
-    (2..=max_indent).contains(&(line.len() - text.len()))
+    let indent = line.len() - text.len();
+    ((2..=3).contains(&indent) || content_col.is_some_and(|col| (col..=col + 3).contains(&indent)))
         && text.starts_with("<!--")
         && !text.contains("-->")
         && !text.contains("--!>")
@@ -368,17 +369,32 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
         // close the child's raw comment in the rendered HTML. After the
         // generated header, a source BOM is plain text before the first
         // bullet, so only root indentation (up to three spaces) is raw there.
-        let max_child_indent = if index == 0 && source.starts_with('\u{feff}') {
-            3
-        } else {
-            5
+        let prose_column = |tail: &str, marker_width| {
+            tail.strip_prefix(' ')
+                .filter(|prose| prose.starts_with(char::is_alphabetic))
+                .map(|_| marker_width + 1)
         };
+        let content_col = text
+            .strip_prefix(['-', '+', '*'])
+            .and_then(|tail| prose_column(tail, 1))
+            .or_else(|| {
+                // Limit ordered markers to the start of a block. A marker
+                // after prose may not actually start a Markdown list.
+                if !was_blank {
+                    return None;
+                }
+                let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if !(1..=9).contains(&digits) {
+                    return None;
+                }
+                text[digits..]
+                    .strip_prefix(['.', ')'])
+                    .and_then(|tail| prose_column(tail, digits + 1))
+            });
+        let child_col = content_col.filter(|_| index != 0 || !source.starts_with('\u{feff}'));
         if indent == 0
-            && text
-                .strip_prefix(['-', '+', '*'])
-                .and_then(|tail| tail.strip_prefix(' '))
-                .is_some_and(|prose| prose.starts_with(char::is_alphabetic))
-            && terminal_child_comment(following.clone(), max_child_indent)
+            && content_col.is_some()
+            && terminal_child_comment(following.clone(), child_col)
         {
             let line = index + 2;
             return Err(format!(
@@ -752,6 +768,34 @@ mod tests {
         let root_fence = "```md\n- Not a list.\n  <!-- literal";
         let error = has_rule(root_fence, rule, rule).unwrap_err();
         assert!(error.contains("close the Markdown code fence"), "{error}");
+    }
+
+    #[test]
+    fn terminal_raw_child_of_ordered_item_preserves_indentation_gaps() {
+        let rule = "Test the map.";
+        for (marker, col) in [("1.", 3), ("23)", 4), ("987654321.", 11)] {
+            for indent in 2..=15 {
+                let item = format!("{marker} Existing task.\n{}<!-- note", " ".repeat(indent));
+                for prefix in ["", "# Notes\n\n", "4. Earlier item.\n\n"] {
+                    let result = has_rule(&format!("{prefix}{item}"), rule, rule);
+                    assert_eq!(
+                        result.is_err(),
+                        indent <= 3 || (col..=col + 3).contains(&indent),
+                        "{prefix:?}{item:?}: {result:?}"
+                    );
+                }
+                let bom = has_rule(&format!("\u{feff}{item}"), rule, rule);
+                assert_eq!(bom.is_err(), indent <= 3, "{item:?} with BOM: {bom:?}");
+            }
+        }
+        for allowed in [
+            "Standalone paragraph.\n2. Not a list.\n    <!-- literal",
+            "1234567890. Not a list.\n           <!-- literal",
+            "1. Existing task.\n    <!-- closed -->",
+            "```md\n1. Not a list.\n    <!-- literal\n```",
+        ] {
+            assert_eq!(has_rule(allowed, rule, rule), Ok(false), "{allowed:?}");
+        }
     }
 
     #[test]
