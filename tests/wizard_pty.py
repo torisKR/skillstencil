@@ -274,6 +274,121 @@ class Wizard(unittest.TestCase):
         self.assertEqual(generated.read_bytes(), original)
         self.command("doctor")
 
+    def test_view_one_file_at_a_time_before_deciding(self):
+        rule = "State which tests ran."
+        names = [".skillstencil/rules.md", ".skillstencil/skills.tsv", "AGENTS.md",
+                 "CLAUDE.md", ".skillstencil/generated.tsv"]
+        for columns in (32, 40, 80):
+            with self.subTest(columns=columns), Terminal(self.root, size=(12, columns)) as t:
+                self.preview(t, rule)
+                preview = t.output.splitlines()
+                headers = [i for i, row in enumerate(preview) if row.startswith(b"create  ")]
+                paths = [preview[i].removeprefix(b"create  ").decode() for i in headers]
+                self.assertEqual(set(paths), set(names))
+                self.assertNotIn(preview[headers[0]], preview[-12:])
+                expected = {}
+                for i, path in enumerate(paths):
+                    end = headers[i + 1] if i + 1 < len(headers) else preview.index(b"Edit: .skillstencil/rules.md") - 1
+                    expected[path] = preview[headers[i]:end]
+                t.output = b""
+                t.send("V\n")
+                t.until("File number (Enter: back):")
+                for i, path in enumerate(paths, 1):
+                    self.assertIn(f"{i}. {path}".encode(), t.output)
+                for entry in ("0", "999", "y", "nonsense"):
+                    t.output = b""
+                    t.send(entry + "\n")
+                    t.until("Choose a listed file number.")
+                    t.until("File number (Enter: back):")
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertEqual(snapshot(self.root), {})
+                for index in (1, len(paths), 2, 3, 4, 1):
+                    t.output = b""
+                    t.send(f"{index}\n")
+                    t.until("File number (Enter: back):")
+                    rows = t.output.splitlines()
+                    path = paths[index - 1]
+                    start = rows.index(f"create  {path}".encode())
+                    self.assertEqual(rows[start:start + len(expected[path])], expected[path])
+                    self.assertNotIn(b"1. .skillstencil/rules.md", t.output)
+                    if index == 1:
+                        self.assertIn(b"create  .skillstencil/rules.md", rows[-6:])
+                    self.assertEqual(sum(r.startswith(b"create  ") for r in rows), 1)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertEqual(snapshot(self.root), {})
+                t.output = b""
+                t.send("L\n")
+                t.until("File number (Enter: back):")
+                for i, path in enumerate(paths, 1):
+                    self.assertIn(f"{i}. {path}".encode(), t.output)
+                t.output = b""
+                t.send("\n")
+                t.until("Write 5 files? [y/N]")
+                self.assertIn(b"View files: type v, then Enter.", t.output)
+                t.send("\n")
+                t.until("Cancelled. Nothing written.")
+                t.exit()
+                self.assertEqual(snapshot(self.root), {})
+
+    def test_read_only_view_can_cancel_or_reenter_the_write_decision(self):
+        self.put("AGENTS.md", "My handwritten notes.\r\n")
+        before = snapshot(self.root)
+        rule = "Name the checked screen."
+        for cancel in ("n\n", "No\n", "\x04", None):
+            with self.subTest(cancel=cancel), Terminal(self.root) as t:
+                self.preview(t, rule)
+                t.send("view\n")
+                t.until("File number (Enter: back):")
+                if cancel is None:
+                    t.child.send_signal(signal.SIGINT)
+                    t.exit(-signal.SIGINT)
+                else:
+                    t.send(cancel)
+                    t.until("Cancelled. Nothing written.")
+                    t.exit()
+            self.assertEqual(snapshot(self.root), before)
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            t.output = b""
+            t.send("3\n")
+            t.until("File number (Enter: back):")
+            self.assertIn(b"update  AGENTS.md", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("\n")
+            t.until("Write 5 files? [y/N]")
+            self.assertEqual(snapshot(self.root), before)
+            t.send("yes\n")
+            t.until("Applied 5 file change(s).")
+            t.exit()
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn(rule, (self.root / name).read_text())
+        self.assertTrue((self.root / "AGENTS.md").read_bytes().startswith(before[Path("AGENTS.md")]))
+
+    def test_view_replays_the_original_plan_and_never_accepts_stale_changes(self):
+        self.put("AGENTS.md", "Keep these local notes.\n")
+        with Terminal(self.root) as t:
+            self.preview(t, "List the checked platforms.")
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            self.put("AGENTS.md", "Another editor's newer notes.\nNew second line.\nNew third line.\n")
+            changed = snapshot(self.root)
+            t.output = b""
+            t.send("3\n")
+            t.until("File number (Enter: back):")
+            self.assertIn(b"update  AGENTS.md", t.output)
+            self.assertIn(b"@@ from line 2 @@", t.output)
+            self.assertNotIn(b"@@ from line 4 @@", t.output)
+            t.output = b""
+            t.send("\n")
+            t.until("Write 5 files? [y/N]")
+            t.send("y\n")
+            t.until("project changed since preview")
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), changed)
+
     def test_empty_first_rule_cancels(self):
         with Terminal(self.root) as t:
             self.start(t, "")

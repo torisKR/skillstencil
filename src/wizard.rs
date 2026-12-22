@@ -474,6 +474,82 @@ enum Review {
     Edit,
 }
 
+// Both the first preview and the file viewer must show the same frozen plan.
+fn show_change(out: &mut impl Write, t: &Target) -> Result<(), String> {
+    show(
+        out,
+        format_args!(
+            "{}  {}\n",
+            if t.old.is_none() { "create" } else { "update" },
+            t.path
+        ),
+    )?;
+    diff(out, t.old.as_deref().unwrap_or(""), &t.new).map_err(|e| e.to_string())
+}
+
+fn list_files(out: &mut impl Write, changes: &[&Target]) -> Result<(), String> {
+    show(out, format_args!("\nRead-only file review:\n"))?;
+    for (index, t) in changes.iter().enumerate() {
+        writeln!(out, "{}. {}", index + 1, t.path).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn write_choice(
+    changes: &[&Target],
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<Option<String>, String> {
+    let count = changes.len();
+    let files = if count == 1 { "file" } else { "files" };
+    loop {
+        show(
+            out,
+            format_args!(
+                "\nView files: type v, then Enter.\nNew draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
+            ),
+        )?;
+        let choice = answer(input)?;
+        if !choice
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("v") || s.eq_ignore_ascii_case("view"))
+        {
+            return Ok(choice);
+        }
+
+        list_files(out, changes)?;
+        loop {
+            show(
+                out,
+                format_args!("l: list files. n: cancel.\nFile number (Enter: back): "),
+            )?;
+            let Some(entry) = answer(input)? else {
+                return Ok(None);
+            };
+            if entry.is_empty() {
+                break;
+            }
+            if entry.eq_ignore_ascii_case("n") || entry.eq_ignore_ascii_case("no") {
+                return Ok(None);
+            }
+            if entry.eq_ignore_ascii_case("l") || entry.eq_ignore_ascii_case("list") {
+                list_files(out, changes)?;
+                continue;
+            }
+            let selected = entry
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| changes.get(i));
+            if let Some(t) = selected {
+                show_change(out, t)?;
+            } else {
+                show(out, format_args!("Choose a listed file number.\n"))?;
+            }
+        }
+    }
+}
+
 fn review_rule(
     root: &Path,
     rule: &str,
@@ -503,15 +579,7 @@ fn review_rule(
         ),
     )?;
     for t in &changes {
-        show(
-            &mut out,
-            format_args!(
-                "{}  {}\n",
-                if t.old.is_none() { "create" } else { "update" },
-                t.path
-            ),
-        )?;
-        diff(&mut out, t.old.as_deref().unwrap_or(""), &t.new).map_err(|e| e.to_string())?;
+        show_change(&mut out, t)?;
     }
     if changes
         .iter()
@@ -530,15 +598,7 @@ fn review_rule(
         )?;
     }
     show_notes(&mut out)?;
-    let count = changes.len();
-    let files = if count == 1 { "file" } else { "files" };
-    show(
-        &mut out,
-        format_args!(
-            "\nNew draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
-        ),
-    )?;
-    let choice = answer(&mut input)?.unwrap_or_default();
+    let choice = write_choice(&changes, &mut input, &mut out)?.unwrap_or_default();
     if choice.eq_ignore_ascii_case("e") || choice.eq_ignore_ascii_case("edit") {
         return Ok(Review::Edit);
     }
