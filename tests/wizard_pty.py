@@ -308,6 +308,64 @@ class Wizard(unittest.TestCase):
                     t.exit(2)
                 self.assertEqual(snapshot(self.root), before)
 
+    def test_unclosed_note_reports_its_line_then_recovers_without_rewriting_notes(self):
+        private = "EDITOR_NOTE_NOT_FOR_TERMINAL"
+        rule = "Record the device you tested."
+        original = "# Notes\r\n\r\n  <!-- " + private + "\r\nstill drafting"
+        self.put(".skillstencil/rules.md", original)
+        self.put(".skillstencil/skills.tsv", "# No skills.\r\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.start(t, rule)
+            t.until("Nothing written.")
+            self.assertIn(b".skillstencil/rules.md:3:", t.output)
+            self.assertIn(b"close the HTML comment with -->", t.output)
+            self.assertNotIn(private.encode(), t.output)
+            self.assertNotIn(b"Preview:", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), before)
+
+        # The author closes their own note. The retry still requires confirmation.
+        fixed = original + "\r\n-->\r\n"
+        self.put(".skillstencil/rules.md", fixed)
+        before = snapshot(self.root)
+        for apply in (False, True):
+            with Terminal(self.root) as t:
+                self.preview(t, rule)
+                self.assertEqual(snapshot(self.root), before)
+                t.send("y\n" if apply else "\n")
+                t.until("Applied 3 file change(s)" if apply else "Cancelled.")
+                t.exit()
+            if not apply:
+                self.assertEqual(snapshot(self.root), before)
+        expected = fixed + "- " + rule + "\r\n"
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(), expected.encode())
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.assertIn(expected.replace("\r\n", "\n").encode(), (self.root / name).read_bytes())
+        self.command("doctor")
+        applied = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.start(t, rule)
+            t.until("Already up to date.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), applied)
+
+    def test_bom_prefixed_first_line_unfinished_comment_preserves_source_bytes(self):
+        note = "\ufeff<!-- scratch notes\r\n"
+        self.put(".skillstencil/rules.md", note)
+        self.put(".skillstencil/skills.tsv", "# No skills.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.start(t, "Report any skipped tests.")
+            t.until("Nothing written.")
+            self.assertIn(b".skillstencil/rules.md:1: close the HTML comment with -->", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), before)
+
     def test_fence_markers_inside_a_comment_do_not_block_an_unrelated_rule(self):
         original = "# Notes\n<!-- An example shown to editors only:\n```text\nnot a fence\n-->\n"
         self.put(".skillstencil/rules.md", original)

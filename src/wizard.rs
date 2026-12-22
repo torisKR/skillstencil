@@ -99,9 +99,12 @@ fn shallow_list_column(text: &str, indent: usize) -> Option<usize> {
 
 fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
     let mut open = None;
-    let mut in_comment = false;
+    let mut comment_line = None;
     let mut list_col = None;
-    for line in source.lines() {
+    // A single leading UTF-8 BOM is an encoding signature, not Markdown content.
+    // Ignore it while scanning; build() still uses the untouched source for writes.
+    let markdown = source.strip_prefix('\u{feff}').unwrap_or(source);
+    for (index, line) in markdown.lines().enumerate() {
         let text = line.trim_start_matches([' ', '\t']);
         let indent = after_padding(0, &line[..line.len() - text.len()]);
         let delimiter = if indent <= 3 { fence(text) } else { None };
@@ -113,8 +116,10 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
             }
             continue; // Literal code, not a saved rule.
         }
-        if in_comment {
-            in_comment = !line.contains("-->");
+        if comment_line.is_some() {
+            if line.contains("-->") {
+                comment_line = None;
+            }
             continue;
         }
         if text.is_empty() || indent > 3 || list_col.is_some_and(|col| indent >= col) {
@@ -122,7 +127,7 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
         }
         list_col = shallow_list_column(text, indent);
         if text.starts_with("<!--") {
-            in_comment = !text.contains("-->");
+            comment_line = (!text.contains("-->")).then_some(index + 1);
             continue;
         }
         if let Some((ch, len, tail)) = delimiter {
@@ -143,6 +148,12 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
     if open.is_some() {
         return Err(format!(
             "{}: close the Markdown code fence before adding a rule. Nothing written.",
+            profile::RULES
+        ));
+    }
+    if let Some(line) = comment_line {
+        return Err(format!(
+            "{}:{line}: close the HTML comment with --> before adding a rule. Nothing written.",
             profile::RULES
         ));
     }
@@ -301,7 +312,7 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, rule_body};
+    use super::{answer, has_rule, rule_body};
 
     #[test]
     fn only_a_single_separated_unordered_marker_is_presentation() {
@@ -321,6 +332,38 @@ mod tests {
             ("+ + +", "+ +"),
         ] {
             assert_eq!(rule_body(input), expected);
+        }
+    }
+
+    #[test]
+    fn only_an_unclosed_top_level_comment_blocks_appending() {
+        let rule = "Test the map.";
+        for note in [
+            "<!-- closed here -->",
+            "\u{feff}<!-- closed here -->",
+            "# Notes\n\u{feff}<!-- not a leading encoding signature",
+            "<!-- notes\n- Test the map.\n-->",
+            "```md\n<!-- literal example\n```",
+            "   ~~~~\n<!-- literal example\n   ~~~~",
+            "    <!-- indented code",
+            r"\<!-- escaped marker",
+            "- A parent list item\n  <!-- nested note",
+        ] {
+            assert_eq!(has_rule(note, rule, rule), Ok(false), "{note:?}");
+        }
+        assert!(has_rule("\u{feff}<!-- unfinished", rule, rule)
+            .unwrap_err()
+            .starts_with(".skillstencil/rules.md:1:"));
+        let already_saved = "- Test the map.\n<!-- unfinished note below";
+        assert_eq!(has_rule(already_saved, rule, rule), Ok(true));
+        for indent in 0..=3 {
+            let draft = format!(
+                "# Notes\r\n<!-- done -->\r\n\r\n{}<!-- draft\r\n- Test the map.",
+                " ".repeat(indent)
+            );
+            let error = has_rule(&draft, rule, rule).unwrap_err();
+            assert!(error.starts_with(".skillstencil/rules.md:4:"));
+            assert!(error.contains("close the HTML comment with -->"));
         }
     }
 
