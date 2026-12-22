@@ -206,7 +206,7 @@ fn filling_a_never_synced_starter_preserves_the_existing_source() {
 }
 
 #[test]
-fn only_a_custom_emitted_skill_requires_source_recovery_lf_or_crlf() {
+fn only_a_custom_emitted_skill_requires_source_recovery_with_or_without_final_newline() {
     let seed = Repo::new();
     fs::create_dir_all(seed.0.join(".skillstencil/skills")).unwrap();
     fs::write(seed.0.join(RULES), "Keep our own checklist.\n").unwrap();
@@ -218,7 +218,7 @@ fn only_a_custom_emitted_skill_requires_source_recovery_lf_or_crlf() {
     .unwrap();
     seed.run(&["sync", "--apply"], 0);
     for adapter in [".agents", ".claude"] {
-        for crlf in [false, true] {
+        for ending in ["lf", "crlf", "lf-no-final-newline", "crlf-no-final-newline"] {
             let r = Repo::new();
             let key = format!("{adapter}/skills/mobile-qa/SKILL.md");
             let body = fs::read_to_string(seed.0.join(&key)).unwrap();
@@ -226,10 +226,13 @@ fn only_a_custom_emitted_skill_requires_source_recovery_lf_or_crlf() {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(
                 target,
-                if crlf {
-                    body.replace('\n', "\r\n")
-                } else {
-                    body
+                match ending {
+                    "crlf" => body.replace('\n', "\r\n"),
+                    "lf-no-final-newline" => body.strip_suffix('\n').unwrap().to_owned(),
+                    "crlf-no-final-newline" => {
+                        body.strip_suffix('\n').unwrap().replace('\n', "\r\n")
+                    }
+                    _ => body,
                 },
             )
             .unwrap();
@@ -238,6 +241,7 @@ fn only_a_custom_emitted_skill_requires_source_recovery_lf_or_crlf() {
                 &["doctor"][..],
                 &["init"],
                 &["init", "--apply"],
+                &["sync"],
                 &["sync", "--apply"],
             ] {
                 let msg = r.run(cmd, 2);
@@ -255,6 +259,12 @@ fn unrelated_non_utf8_and_marker_examples_do_not_prevent_fresh_setup() {
     fs::create_dir_all(&dir).unwrap();
     let skill = dir.join("SKILL.md");
     let data = b"\xff Handwritten example <!-- skillstencil:skill:v1 1234567890abcdef -->\r\n";
+    for example in [data.as_slice(), &data[..data.len() - 2]] {
+        fs::write(&skill, example).unwrap();
+        let before = snapshot(&r.0);
+        r.run(&["init"], 0);
+        assert_eq!(snapshot(&r.0), before);
+    }
     fs::write(&skill, data).unwrap();
     let before = snapshot(&r.0);
     r.run(&["init"], 0);
@@ -263,4 +273,43 @@ fn unrelated_non_utf8_and_marker_examples_do_not_prevent_fresh_setup() {
     r.run(&["sync", "--apply"], 0);
     r.run(&["doctor"], 0);
     assert_eq!(fs::read(skill).unwrap(), data);
+}
+
+#[test]
+fn a_truncated_final_newline_keeps_the_existing_profile_and_recovery_paths() {
+    for adapter in [".agents", ".claude"] {
+        let r = Repo::managed();
+        let target = r.0.join(format!("{adapter}/skills/review-patch/SKILL.md"));
+        let bytes = fs::read(&target).unwrap();
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        fs::write(&target, &bytes[..bytes.len() - 1]).unwrap();
+        let before = snapshot(&r.0);
+        for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+            let message = r.run(args, 2);
+            assert!(message.contains("managed skill changed"));
+            assert_eq!(snapshot(&r.0), before);
+        }
+        r.run(&["init", "--apply"], 0);
+        assert_eq!(snapshot(&r.0), before);
+
+        // Incomplete primary sources must still be recovered, even when
+        // the altered skill is the only surviving generated artifact.
+        fs::remove_file(r.0.join(RULES)).unwrap();
+        fs::remove_file(r.0.join(".skillstencil/generated.tsv")).unwrap();
+        for file in TREE {
+            fs::remove_file(r.0.join(file)).unwrap();
+        }
+        fs::remove_dir_all(r.0.join(if adapter == ".agents" {
+            ".claude"
+        } else {
+            ".agents"
+        }))
+        .unwrap();
+        let before = snapshot(&r.0);
+        for args in [&["doctor"][..], &["sync", "--apply"], &["init", "--apply"]] {
+            let message = r.run(args, 2);
+            assert!(message.contains(RULES) && message.contains("Restore"));
+            assert_eq!(snapshot(&r.0), before);
+        }
+    }
 }

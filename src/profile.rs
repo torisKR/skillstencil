@@ -123,14 +123,16 @@ fn plain_dir(path: &Path) -> Result<bool, String> {
 fn managed_skill_trailer(path: &Path) -> Result<bool, String> {
     use std::io::{Read, Seek, SeekFrom};
     const PREFIX: &[u8] = b"<!-- skillstencil:skill:v1 ";
-    // prefix, sixteen lowercase hex digits, space/dashes/angle, and LF or CRLF
-    const MAX: usize = 1 + PREFIX.len() + 16 + b" -->\r\n".len();
+    // A complete trailer also indicates a managed copy when an editor removed
+    // its final newline. Keep one preceding byte to verify the line boundary.
+    const MIN: usize = PREFIX.len() + 16 + b" -->".len();
+    const MAX: usize = 1 + MIN + b"\r\n".len();
     let md = match fs::symlink_metadata(path) {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(format!("{path:?}: {e}")),
     };
-    if !md.is_file() || fs_guard::linked(&md) || md.len() < (MAX - 2) as u64 {
+    if !md.is_file() || fs_guard::linked(&md) || md.len() < MIN as u64 {
         return Ok(false);
     }
     #[cfg(unix)]
@@ -150,6 +152,7 @@ fn managed_skill_trailer(path: &Path) -> Result<bool, String> {
     let Some(end) = tail
         .strip_suffix(b" -->\r\n")
         .or_else(|| tail.strip_suffix(b" -->\n"))
+        .or_else(|| tail.strip_suffix(b" -->"))
     else {
         return Ok(false);
     };
