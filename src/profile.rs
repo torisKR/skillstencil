@@ -73,14 +73,17 @@ fn has_managed_profile(root: &Path) -> Result<bool, String> {
             return Ok(true);
         }
     }
-    has_skill_only_profile(root)
+    Ok(find_managed_skill(root, |_| true)?.is_some())
 }
 
 // An incomplete checkout may retain only a rendered skill, without root
 // rules or the inventory. Inspect fixed adapter directories, direct eligible
 // IDs and a fixed-size suffix only; never recurse or load whole skill bodies.
 // As with the other I/O, these filesystem checks assume a trusted, idle tree.
-fn has_skill_only_profile(root: &Path) -> Result<bool, String> {
+fn find_managed_skill(
+    root: &Path,
+    matches_id: impl Fn(&str) -> bool,
+) -> Result<Option<String>, String> {
     let mut considered = 0;
     for adapter in ADAPTERS {
         let mut dir = root.to_path_buf();
@@ -98,18 +101,22 @@ fn has_skill_only_profile(root: &Path) -> Result<bool, String> {
         for item in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", adapter.skills))? {
             considered += 1;
             if considered > 1024 {
-                return Err("Too many project skill entries to check for missing sources. Review the existing skill folders and restore the original .skillstencil profile before initializing.".into());
+                return Err("Too many project skill entries to check for managed copies. Review the existing skill folders and restore the original .skillstencil profile and inventory.".into());
             }
             let item = item.map_err(|e| e.to_string())?;
-            if !item.file_name().to_str().is_some_and(id_ok) || !plain_dir(&item.path())? {
+            let name = item.file_name();
+            let Some(id) = name.to_str().filter(|id| id_ok(id) && matches_id(id)) else {
+                continue;
+            };
+            if !plain_dir(&item.path())? {
                 continue;
             }
             if managed_skill_trailer(&item.path().join("SKILL.md"))? {
-                return Ok(true);
+                return Ok(Some(format!("{}/{id}/SKILL.md", adapter.skills)));
             }
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn plain_dir(path: &Path) -> Result<bool, String> {
@@ -357,6 +364,8 @@ pub(crate) fn sync_sources(root: &Path, body: &str, manifest: &str) -> Result<Ve
                 }
             }
         }
+    } else if let Some(path) = find_managed_skill(root, |id| !entries.contains_key(id))? {
+        return Err(format!("{path}: skill removed from allowlist while the generated inventory is missing. Restore the inventory or review and move or delete old generated copies yourself; no files changed."));
     }
     let mut targets = Vec::new();
     for a in ADAPTERS {

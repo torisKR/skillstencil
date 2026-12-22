@@ -345,3 +345,63 @@ fn sync_never_masks_a_same_named_legacy_claude_command() {
         assert_eq!(fs::read(r.0.join(OTHER)).unwrap(), b"Unrelated command.\n");
     }
 }
+
+#[test]
+fn missing_inventory_cannot_hide_unlisted_managed_skills() {
+    const INDEX: &str = ".skillstencil/generated.tsv";
+    for remaining in ["both", ".agents", ".claude"] {
+        let r = Repo::managed();
+        let paths = [
+            ".agents/skills/review-patch/SKILL.md",
+            ".claude/skills/review-patch/SKILL.md",
+        ];
+        for path in paths {
+            if remaining != "both" && !path.starts_with(remaining) {
+                fs::remove_file(r.0.join(path)).unwrap();
+            }
+        }
+        fs::write(r.0.join(CATALOG), "# No skills enabled.\n").unwrap();
+        fs::remove_file(r.0.join(INDEX)).unwrap();
+        let before = snapshot(&r.0);
+        for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+            let msg = r.run(args, 2);
+            assert!(msg.contains("skill removed from allowlist") && msg.contains("inventory"));
+            assert!(paths.iter().any(|path| msg.contains(*path)));
+            assert_eq!(snapshot(&r.0), before);
+        }
+        for path in paths {
+            let target = r.0.join(path);
+            if target.exists() {
+                fs::remove_file(target).unwrap();
+            }
+        }
+        r.run(&["sync", "--apply"], 0);
+        r.run(&["doctor"], 0);
+        assert_eq!(
+            fs::read_to_string(r.0.join(INDEX)).unwrap().lines().count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn missing_inventory_can_be_restored_when_all_managed_skills_are_listed() {
+    const INDEX: &str = ".skillstencil/generated.tsv";
+    let r = Repo::managed();
+    let unrelated = r.0.join(".claude/skills/handwritten/SKILL.md");
+    fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+    fs::write(
+        &unrelated,
+        b"\xff Example <!-- skillstencil:skill:v1 1234567890abcdef -->\n",
+    )
+    .unwrap();
+    let expected = snapshot(&r.0);
+    fs::remove_file(r.0.join(INDEX)).unwrap();
+    let missing = snapshot(&r.0);
+    r.run(&["doctor"], 1);
+    r.run(&["sync"], 0);
+    assert_eq!(snapshot(&r.0), missing);
+    r.run(&["sync", "--apply"], 0);
+    r.run(&["doctor"], 0);
+    assert_eq!(snapshot(&r.0), expected);
+}
