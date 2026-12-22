@@ -1,14 +1,17 @@
 """Unix terminal acceptance tests: python3 tests/wizard_pty.py path/to/skillstencil."""
 import errno
+import fcntl
 import os
 from pathlib import Path
 import pty
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -16,10 +19,13 @@ BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstenc
 
 
 class Terminal:
-    def __init__(self, root, command=None, env=None):
+    def __init__(self, root, command=None, env=None, size=None):
         self.master, slave = pty.openpty()
         self.output = b""
         try:
+            if size is not None:
+                rows, columns = size
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
             self.child = subprocess.Popen(command or [BIN], cwd=root, env=env,
                                           stdin=slave, stdout=slave, stderr=slave)
         finally:
@@ -122,7 +128,7 @@ class Wizard(unittest.TestCase):
         with Terminal(self.root) as t:
             self.preview(t, first)
             for command, discarded, replacement in (("e", first, second), ("EdIt", second, last)):
-                self.assertIn(b"e to edit", t.output)
+                self.assertIn(b"New draft: type e, then Enter.", t.output)
                 self.assertEqual(snapshot(self.root), original)
                 t.output = b""
                 t.send(command + "\n")
@@ -174,8 +180,10 @@ class Wizard(unittest.TestCase):
                 self.preview(t, "테스트 결과를 적어 주세요.")
                 self.assertIn("+- 테스트 결과를 적어 주세요.".encode(), t.output)
                 self.assertIn(b"create  CLAUDE.md", t.output)
-                self.assertIn(b".skillstencil/rules.md (source) -> AGENTS.md (Codex)", t.output)
-                self.assertIn(b"no skills are installed by this first step", t.output)
+                self.assertIn(b"Edit: .skillstencil/rules.md", t.output)
+                self.assertIn(b"For Codex: AGENTS.md", t.output)
+                self.assertIn(b"For Claude Code: CLAUDE.md", t.output)
+                self.assertIn(b"This step installs no skills.", t.output)
                 self.assertEqual(snapshot(self.root), {})
                 if cancel is None:
                     t.child.send_signal(signal.SIGINT)
@@ -223,6 +231,48 @@ class Wizard(unittest.TestCase):
         self.assertEqual(catalog.read_bytes(), fixed)
         for target in ("AGENTS.md", "CLAUDE.md"):
             self.assertIn(rule.encode(), (self.root / target).read_bytes())
+
+    def test_first_run_footer_fits_a_narrow_terminal_and_enter_still_cancels(self):
+        for columns in (32, 40):
+            with self.subTest(columns=columns), Terminal(self.root, size=(12, columns)) as t:
+                self.preview(t, "List the tests you ran.")
+                rows = t.output.splitlines()
+                source = rows.index(b"Edit: .skillstencil/rules.md")
+                footer = [row.rstrip() for row in rows[source:]]
+                self.assertIn(b"For Codex: AGENTS.md", footer)
+                self.assertIn(b"For Claude Code: CLAUDE.md", footer)
+                self.assertIn(b"This step installs no skills.", footer)
+                self.assertIn(b"New draft: type e, then Enter.", footer)
+                self.assertIn(b"Write: type y, then Enter.", footer)
+                self.assertIn(b"Cancel: press Enter alone.", footer)
+                self.assertEqual(footer[-1], b"Write 5 files? [y/N]")
+                self.assertLessEqual(len(footer), 12)
+                self.assertTrue(all(len(row) <= columns for row in rows[source:]))
+                self.assertEqual(snapshot(self.root), {})
+                t.send("\n")
+                t.until("Cancelled.")
+                t.exit()
+                self.assertEqual(snapshot(self.root), {})
+
+    def test_existing_project_footer_counts_only_changed_files(self):
+        self.command("init", "--apply")
+        self.command("sync", "--apply")
+        generated = self.root / "CLAUDE.md"
+        original = generated.read_bytes()
+        generated.unlink()  # Omit one generated copy in this disposable fixture.
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.preview(t, "")
+            self.assertIn(b"Write: type y, then Enter.", t.output)
+            self.assertIn(b"Cancel: press Enter alone.", t.output)
+            self.assertEqual(t.output.splitlines()[-1].rstrip(), b"Write 1 file? [y/N]")
+            self.assertNotIn(b"This step installs no skills.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("y\n")
+            t.until("Applied 1 file change(s)")
+            t.exit()
+        self.assertEqual(generated.read_bytes(), original)
+        self.command("doctor")
 
     def test_empty_first_rule_cancels(self):
         with Terminal(self.root) as t:
@@ -631,7 +681,7 @@ class Wizard(unittest.TestCase):
         with Terminal(self.root) as t:
             self.preview(t, rule)
             self.assertIn(b".agents/skills/review-patch/SKILL.md", t.output)
-            self.assertNotIn(b"no skills are installed by this first step", t.output)
+            self.assertNotIn(b"This step installs no skills.", t.output)
             t.send("y\n")
             t.until("Applied ")
             t.exit()
