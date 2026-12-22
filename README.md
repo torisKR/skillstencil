@@ -131,6 +131,7 @@ To add a skill rather than change the sample, create a new ID/description row an
 | --- | --- |
 | Handwritten root instructions | The first sync appends a marked block; future syncs update that block, not the surrounding prose. |
 | A manually edited block or a skill file already owned by someone else | Sync reports a conflict instead of replacing it. A conflict found during planning stops the write before other files are updated. |
+| A same-named legacy Claude project command | Report the conflict before generating a skill that would take precedence. Leave the command untouched. |
 | A formerly generated skill still on disk after its ID is removed | Report stale copies for manual review; don't delete them or unrelated skills. |
 
 If a teammate edited generated text, save their changes before doing anything else. Move the intended change into the source, restore the generated block from a known-good commit, then preview again. For an independently maintained skill, prefer a different ID. The drift marker detects accidental edits; it is **not** a signature or a security boundary.
