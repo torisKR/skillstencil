@@ -74,9 +74,20 @@ fn after_padding(col: usize, padding: &str) -> usize {
     })
 }
 
+fn atx_heading(text: &str) -> bool {
+    let rest = text.trim_start_matches('#');
+    (1..=6).contains(&(text.len() - rest.len()))
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+}
+
+struct ShallowList {
+    col: usize,
+    opening_atx: bool,
+}
+
 // Only shallow list items can make a 0–3-space fence non-root. Track
 // the content column for those, rather than trying to parse nested Markdown.
-fn shallow_list_column(text: &str, indent: usize) -> Option<usize> {
+fn shallow_list(text: &str, indent: usize) -> Option<ShallowList> {
     let marker_width = match text.as_bytes() {
         [ch @ (b'-' | b'+' | b'*'), ..] if !thematic_break(text, *ch) => 1,
         [digit, b'.' | b')', ..] if digit.is_ascii_digit() => 2,
@@ -88,13 +99,17 @@ fn shallow_list_column(text: &str, indent: usize) -> Option<usize> {
         return None;
     }
     let marker_end = indent + marker_width;
-    let col = after_padding(marker_end, &tail[..tail.len() - content.len()]);
-    let col = if content.is_empty() || col - marker_end > 4 {
+    let padded_col = after_padding(marker_end, &tail[..tail.len() - content.len()]);
+    let padding = padded_col - marker_end;
+    let col = if content.is_empty() || padding > 4 {
         marker_end + 1
     } else {
-        col
+        padded_col
     };
-    (col <= 3).then_some(col)
+    (col <= 3).then_some(ShallowList {
+        col,
+        opening_atx: padding <= 4 && atx_heading(content),
+    })
 }
 
 // Extra padding after a marker is structural only through the fourth column.
@@ -210,10 +225,7 @@ impl HtmlEnd {
 // A sibling list can start at any number after an existing list item. A plain
 // line at the same indentation can still be a lazy continuation of its paragraph.
 fn starts_block(text: &str, allow_standalone_tag: bool) -> bool {
-    let head = text.trim_start_matches('#');
-    let heading = (1..=6).contains(&(text.len() - head.len()))
-        && (head.is_empty() || head.starts_with([' ', '\t']));
-    heading
+    atx_heading(text)
         || text.starts_with('>')
         || text.starts_with("<!--")
         || HtmlEnd::starts(text, allow_standalone_tag).is_some()
@@ -278,7 +290,7 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
     let mut following = source.lines();
     let mut open = None;
     let mut comment_line = None;
-    let mut list_col = None;
+    let mut list: Option<ShallowList> = None;
     // A single leading UTF-8 BOM is an encoding signature, not Markdown content.
     // Ignore it while scanning; build() still uses the untouched source for writes.
     let markdown = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -289,6 +301,11 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
         following.next();
         let was_blank = std::mem::replace(&mut last_blank, text.is_empty());
         let in_paragraph = std::mem::take(&mut root_paragraph);
+        // An opening ATX heading has no paragraph to continue lazily. Only
+        // use that guarantee on the next line: an indented child can start one.
+        let after_list_atx = list
+            .as_mut()
+            .is_some_and(|item| std::mem::take(&mut item.opening_atx));
         if let Some(end) = html {
             if end.ends(text) {
                 html = None;
@@ -307,15 +324,15 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
             comment_line = comment_after_line(line, opened, index + 1)?;
             continue;
         }
-        if text.is_empty() || indent > 3 || list_col.is_some_and(|col| indent >= col) {
+        if text.is_empty() || indent > 3 || list.as_ref().is_some_and(|item| indent >= item.col) {
             // Indented text cannot interrupt an ordinary paragraph already in progress.
-            root_paragraph = in_paragraph && !text.is_empty() && list_col.is_none();
+            root_paragraph = in_paragraph && !text.is_empty() && list.is_none();
             continue;
         }
-        if list_col.is_some() && !was_blank && !starts_block(text, true) {
+        if list.is_some() && !after_list_atx && !was_blank && !starts_block(text, true) {
             continue; // A lazily continued list paragraph still owns its nested examples.
         }
-        list_col = shallow_list_column(text, indent);
+        list = shallow_list(text, indent);
         if text.starts_with("<!--") {
             comment_line = comment_after_line(text, index + 1, index + 1)?;
             continue;
