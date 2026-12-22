@@ -249,6 +249,28 @@ fn whole_item(mut following: std::str::Lines<'_>, col: usize) -> bool {
     true
 }
 
+// Markdown emits the rest of a comment block's closing line as raw HTML.
+// A comment reopened there needs a same-line close: a plain --> on a later
+// Markdown line can be escaped instead. Only track adjacent comments, not
+// comment-like text inside arbitrary markup (e.g. a tag attribute).
+fn comment_after_line(text: &str, opened: usize, line: usize) -> Result<Option<usize>, String> {
+    let Some((_, after)) = text.split_once("-->") else {
+        return Ok(Some(opened));
+    };
+    let mut tail = after.trim_start_matches([' ', '\t']);
+    while tail.starts_with("<!--") {
+        let Some((_, after)) = tail.split_once("-->") else {
+            return Err(format!(
+                "{}:{line}: close the reopened HTML comment with --> on the same line \
+                 or move its opener to its own line before adding a rule. Nothing written.",
+                profile::RULES
+            ));
+        };
+        tail = after.trim_start_matches([' ', '\t']);
+    }
+    Ok(None)
+}
+
 fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
     let mut html: Option<HtmlEnd> = None;
     let mut last_blank = true;
@@ -281,10 +303,8 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
             }
             continue; // Literal code, not a saved rule.
         }
-        if comment_line.is_some() {
-            if line.contains("-->") {
-                comment_line = None;
-            }
+        if let Some(opened) = comment_line {
+            comment_line = comment_after_line(line, opened, index + 1)?;
             continue;
         }
         if text.is_empty() || indent > 3 || list_col.is_some_and(|col| indent >= col) {
@@ -297,7 +317,7 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
         }
         list_col = shallow_list_column(text, indent);
         if text.starts_with("<!--") {
-            comment_line = (!text.contains("-->")).then_some(index + 1);
+            comment_line = comment_after_line(text, index + 1, index + 1)?;
             continue;
         }
         if let Some((ch, len, tail)) = delimiter {
