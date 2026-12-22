@@ -249,14 +249,19 @@ fn load(manifest: &str) -> Result<BTreeMap<String, String>, String> {
         }
         render::validate_prose(desc)
             .map_err(|e| format!("{MANIFEST}:{row}: invalid description (column 2): {e}"))?;
-        if entries.insert(id.to_owned(), desc.to_owned()).is_some() {
-            return Err(format!("{MANIFEST}:{row}: duplicate ID {id}"));
+        if let Some((_, first_row)) = entries.insert(id, (desc, row)) {
+            return Err(format!(
+                "{MANIFEST}:{row}: duplicate ID {id} (column 1; first listed on line {first_row}). Keep one row for this skill."
+            ));
         }
         if entries.len() > 64 {
             return Err(format!("{MANIFEST}: at most 64 skills"));
         }
     }
-    Ok(entries)
+    Ok(entries
+        .into_iter()
+        .map(|(id, (desc, _))| (id.to_owned(), desc.to_owned()))
+        .collect())
 }
 
 // Never implicitly adopt an existing folder of scripts, hooks or supporting files as a new skill.

@@ -227,6 +227,56 @@ fn catalog_errors_point_to_the_column_and_fix_without_echoing_input_or_writing()
 }
 
 #[test]
+fn duplicate_catalog_id_points_to_both_physical_lines_without_writing() {
+    let r = Repo::synced();
+    let files = [
+        "AGENTS.md",
+        "CLAUDE.md",
+        CODEX,
+        CLAUDE,
+        ".skillstencil/generated.tsv",
+    ];
+    let original = files.map(|path| r.get(path));
+    let pending_rules = "A pending source edit.\n";
+    r.put(SOURCE, pending_rules);
+    let first = "First description.";
+    let second = "Second description.";
+    let lines = [
+        "# Shared skills".into(),
+        "".into(),
+        format!("review-patch\t{first}"),
+        "other-skill\tCheck a separate workflow.".into(),
+        "# Pasted rows".into(),
+        "".into(),
+        format!("review-patch\t{second}"),
+    ];
+    for (bom, eol) in [("", "\n"), ("\u{feff}", "\r\n")] {
+        let catalog = format!("{bom}{}{eol}", lines.join(eol));
+        r.put(LIST, &catalog);
+        for (cmd, apply) in [("doctor", false), ("sync", false), ("sync", true)] {
+            let result = r.cli(cmd, apply, 2);
+            let message = String::from_utf8(result.stderr).unwrap();
+            assert!(
+                message.contains(&format!("{LIST}:7: duplicate ID review-patch")),
+                "{message}"
+            );
+            assert!(
+                message.contains("first listed on line 3") && message.contains("Keep one row"),
+                "{message}"
+            );
+            assert!(
+                !message.contains(first) && !message.contains(second),
+                "{message}"
+            );
+            assert!(result.stdout.is_empty());
+            assert_eq!(r.get(LIST), catalog);
+            assert_eq!(r.get(SOURCE), pending_rules);
+            assert_eq!(files.map(|path| r.get(path)), original);
+        }
+    }
+}
+
+#[test]
 fn catalog_accepts_an_id_on_the_limit_and_a_512_byte_unicode_description() {
     let r = Repo::new();
     let id = format!("1-{}", "a".repeat(62));
