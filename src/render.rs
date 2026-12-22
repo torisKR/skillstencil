@@ -1,4 +1,6 @@
 //! Render deterministic, reviewable documents; protect handwritten instructions.
+// An editor may put this encoding prefix at byte zero, before any Markdown.
+const UTF8_BOM: &str = "\u{feff}";
 const TAG: &str = "<!-- skillstencil:";
 const BEGIN: &str = "<!-- skillstencil:rules:v1 ";
 const END: &str = "<!-- skillstencil:end -->";
@@ -26,7 +28,7 @@ pub fn rules(old: &str, rules: &str) -> Result<String, String> {
     let body = format!("{}\n", rules.trim_end_matches('\n'));
     let block = format!("{BEGIN}{} -->\n{body}{END}", checksum(&body));
     if !old.contains(TAG) {
-        let sep = if old.is_empty() {
+        let sep = if matches!(old, "" | UTF8_BOM) {
             ""
         } else if old.ends_with('\n') {
             "\n"
@@ -54,7 +56,7 @@ pub fn rules(old: &str, rules: &str) -> Result<String, String> {
         .unwrap_or(contents)
         .split_once(" -->\n")
         .ok_or("invalid managed rules header")?;
-    if !(before.is_empty() || before.ends_with('\n'))
+    if !(matches!(before, "" | UTF8_BOM) || before.ends_with('\n'))
         || !(after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
         || stamp != checksum(previous)
     {
@@ -138,6 +140,37 @@ mod tests {
                 surround(&updated)
             );
             assert!(rules(&old.replace("List tests.", "My edited rule."), "New rule.").is_err());
+        }
+    }
+
+    #[test]
+    fn one_leading_utf8_bom_is_preserved_before_a_valid_rules_block() {
+        let bom = "\u{feff}";
+        let first = rules("", "List tests.\n").unwrap();
+        let updated = rules("", "List results.\n").unwrap();
+        assert_eq!(
+            rules(bom, "List tests.\n").unwrap(),
+            format!("{bom}{first}")
+        );
+        for nl in ["\n", "\r\n"] {
+            let wrap = |block: &str| format!("{bom}{}Local notes", block.replace('\n', nl));
+            let original = wrap(&first);
+            assert_eq!(rules(&original, "List tests.\n").unwrap(), original);
+            assert_eq!(rules(&original, "List results.\n").unwrap(), wrap(&updated));
+        }
+    }
+
+    #[test]
+    fn a_bom_does_not_allow_mid_line_headers_or_edited_rules() {
+        let bom = "\u{feff}";
+        let valid = rules("", "List tests.\n").unwrap();
+        for bad in [
+            format!("{bom}{bom}{valid}"),
+            format!(" {bom}{valid}"),
+            format!("{bom}prefix{valid}"),
+            format!("{bom}{}", valid.replace("List tests.", "Other text.")),
+        ] {
+            assert!(rules(&bad, "Next rule.\n").is_err());
         }
     }
 
