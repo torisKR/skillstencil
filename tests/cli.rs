@@ -1037,7 +1037,10 @@ fn sync_never_traverses_linked_claude_legacy_commands() {
             let out = r.cli("sync", apply, 2);
             let err = String::from_utf8_lossy(&out.stderr);
             assert!(err.contains(LEGACY) && err.contains("symbolic links"));
-            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
             for file in [
                 "AGENTS.md",
                 "CLAUDE.md",
