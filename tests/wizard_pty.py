@@ -499,7 +499,8 @@ class Wizard(unittest.TestCase):
         private = "EDITOR_NOTE_NOT_FOR_TERMINAL"
         rule = "Record the device you tested."
         cases = (("# Notes\n- Existing task.\n  <!-- ", "\n", "", 3),
-                 ("\ufeff+ 기존 규칙.\r\n     <!-- ", "\r\n", "\r\n\r\n", 2))
+                 ("\ufeff* First item.\r\n   <!-- ", "\r\n", "", 2),
+                 ("\ufeff# Notes\r\n+ 기존 규칙.\r\n     <!-- ", "\r\n", "\r\n\r\n", 3))
         rules = self.root / ".skillstencil/rules.md"
         for prefix, nl, trailing, line in cases:
             with self.subTest(line=line, newline=nl):
@@ -513,13 +514,14 @@ class Wizard(unittest.TestCase):
                     t.until("Nothing written.")
                     error = f".skillstencil/rules.md:{line}: close the nested HTML comment with -->"
                     self.assertIn(error.encode(), t.output)
+                    self.assertIn(b"on the same line before adding a rule", t.output)
                     self.assertNotIn(private.encode(), t.output)
                     self.assertNotIn(b"Preview:", t.output)
                     self.assertNotIn(b"[y/N]", t.output)
                     t.exit(2)
                 self.assertEqual(snapshot(self.root), broken)
 
-                # Close the note on its own line without touching the existing item.
+                # Close the note on its opening line without touching the existing item.
                 fixed = start + " -->" + (trailing or nl)
                 self.put(".skillstencil/rules.md", fixed)
                 before = snapshot(self.root)
@@ -547,6 +549,8 @@ class Wizard(unittest.TestCase):
 
     def test_literal_or_closed_child_comments_do_not_block_append(self):
         cases = (
+            "\ufeff- Not a list in the generated section.\n    <!-- escaped there\n",
+            "\ufeff+ Not a list in the generated section.\n     <!-- escaped there\n",
             "- Existing task.\n      <!-- not a raw block\n",
             "- Existing task.\n\n      <!-- literal indented code\n",
             "-     Literal indented code\n      <!-- literal\n",
