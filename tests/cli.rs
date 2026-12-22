@@ -1012,3 +1012,46 @@ fn init_status_stays_neutral_if_agent_files_exist_but_are_outdated() {
     assert_eq!(r.get("CLAUDE.md"), old);
     r.cli("doctor", false, 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn sync_never_traverses_linked_claude_legacy_commands() {
+    use std::os::unix::fs::symlink;
+    const LEGACY: &str = ".claude/commands/review-patch.md";
+    let outside = Repo::new();
+    outside.put("other.md", "Do not touch.\n");
+    for linked_parent in [false, true] {
+        let r = Repo::init();
+        let path = r.0.join(LEGACY);
+        let link = if linked_parent {
+            fs::create_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+            let parent = path.parent().unwrap();
+            symlink(&outside.0, parent).unwrap();
+            parent.to_path_buf()
+        } else {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(outside.0.join("missing.md"), &path).unwrap();
+            path.clone()
+        };
+        for apply in [false, true] {
+            let out = r.cli("sync", apply, 2);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(LEGACY) && err.contains("symbolic links"));
+            assert!(fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            for file in [
+                "AGENTS.md",
+                "CLAUDE.md",
+                CODEX,
+                CLAUDE,
+                ".skillstencil/generated.tsv",
+            ] {
+                assert!(!r.exists(file), "unexpected output: {file}");
+            }
+        }
+    }
+    assert_eq!(outside.get("other.md"), "Do not touch.\n");
+    assert_eq!(fs::read_dir(&outside.0).unwrap().count(), 1);
+}

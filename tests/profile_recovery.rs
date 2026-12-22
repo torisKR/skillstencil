@@ -313,3 +313,35 @@ fn a_truncated_final_newline_keeps_the_existing_profile_and_recovery_paths() {
         }
     }
 }
+
+#[test]
+fn sync_never_masks_a_same_named_legacy_claude_command() {
+    const LEGACY: &str = ".claude/commands/review-patch.md";
+    const OTHER: &str = ".claude/commands/other.md";
+    for already_synced in [false, true] {
+        let r = if already_synced {
+            Repo::managed()
+        } else {
+            let r = Repo::new();
+            r.run(&["init", "--apply"], 0);
+            for name in TREE {
+                fs::write(r.0.join(name), "Handwritten team notes.\n").unwrap();
+            }
+            r
+        };
+        fs::write(r.0.join(RULES), "List the tests you ran.\n").unwrap();
+        fs::create_dir_all(r.0.join(LEGACY).parent().unwrap()).unwrap();
+        fs::write(r.0.join(LEGACY), [0xff, 0x00, 0x7f]).unwrap();
+        fs::write(r.0.join(OTHER), "Unrelated command.\n").unwrap();
+        let before = snapshot(&r.0);
+        for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+            let msg = r.run(args, 2);
+            assert!(msg.contains(LEGACY) && msg.contains("same-named project command"));
+            assert_eq!(snapshot(&r.0), before);
+        }
+        fs::remove_file(r.0.join(LEGACY)).unwrap();
+        r.run(&["sync", "--apply"], 0);
+        r.run(&["doctor"], 0);
+        assert_eq!(fs::read(r.0.join(OTHER)).unwrap(), b"Unrelated command.\n");
+    }
+}
