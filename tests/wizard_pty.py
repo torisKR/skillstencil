@@ -255,6 +255,46 @@ class Wizard(unittest.TestCase):
                 t.exit()
             self.assertEqual(snapshot(self.root), completed)
 
+    def test_post_apply_points_to_the_editable_rule_and_a_read_only_preview(self):
+        notes = {"AGENTS.md": "My Codex notes.\r\n", "CLAUDE.md": "My Claude notes.\n"}
+        for name, text in notes.items():
+            self.put(name, text)
+        original = "List the tested phones."
+        updated = "List the tested devices."
+        with Terminal(self.root) as t:
+            self.preview(t, original)
+            # The source appears in the diff too. Test the advice after saving.
+            t.output = b""
+            t.send("y\n")
+            t.until("press Enter at the rule prompt to preview")
+            self.assertIn(b"To change a saved rule, edit .skillstencil/rules.md", t.output)
+            self.assertIn(b"managed sections of AGENTS.md and CLAUDE.md", t.output)
+            t.exit()
+
+        source = self.root / ".skillstencil/rules.md"
+        changed = source.read_bytes().replace(original.encode(), updated.encode())
+        source.write_bytes(changed)
+        before = snapshot(self.root)
+        for accept in (False, True):
+            with self.subTest(accept=accept), Terminal(self.root) as t:
+                self.preview(t, "")
+                self.assertIn(b"Preview: 2 file change(s)", t.output)
+                self.assertEqual(t.output.splitlines().count(("-- " + original).encode()), 2)
+                self.assertEqual(t.output.splitlines().count(("+- " + updated).encode()), 2)
+                self.assertEqual(snapshot(self.root), before)
+                t.send("y\n" if accept else "\n")
+                t.until("Applied 2 file change(s)" if accept else "Cancelled.")
+                t.exit()
+            if not accept:
+                self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(source.read_bytes(), changed)
+        for name, text in notes.items():
+            saved = (self.root / name).read_bytes()
+            self.assertTrue(saved.startswith(text.encode()))
+            self.assertIn(updated.encode(), saved)
+            self.assertNotIn(original.encode(), saved)
+        self.command("doctor")
+
     def test_pasted_markdown_bullet_is_one_rule_in_preview_apply_and_rerun(self):
         rule = "[ ] 실행한 테스트를 기록하세요."
         for marker in ("- ", "* ", "+ "):
@@ -469,7 +509,7 @@ class Wizard(unittest.TestCase):
         with Terminal(self.root) as t:
             self.preview(t, rule)
             t.send("y\n")
-            t.until("Shared rules are saved in AGENTS.md and CLAUDE.md.")
+            t.until("managed sections of AGENTS.md and CLAUDE.md.")
             self.assertIn(b"Applied 5 file change(s)", t.output)
             t.exit()
         self.assertEqual(override.read_bytes(), original)
