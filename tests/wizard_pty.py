@@ -615,7 +615,10 @@ class Wizard(unittest.TestCase):
         rule = "Record the device you tested."
         cases = (("# Notes\n- Existing task.\n  <!-- ", "\n", "", 3),
                  ("\ufeff* First item.\r\n   <!-- ", "\r\n", "", 2),
-                 ("\ufeff# Notes\r\n+ 기존 규칙.\r\n     <!-- ", "\r\n", "\r\n\r\n", 3))
+                 ("\ufeff# Notes\r\n+ 기존 규칙.\r\n     <!-- ", "\r\n", "\r\n\r\n", 3),
+                 ("1. Existing task.\n    <!-- ", "\n", "", 2),
+                 ("4. Earlier item.\r\n\r\n123456789) Existing task.\r\n           <!-- ",
+                  "\r\n", "\r\n\r\n", 4))
         rules = self.root / ".skillstencil/rules.md"
         for prefix, nl, trailing, line in cases:
             with self.subTest(line=line, newline=nl):
@@ -664,6 +667,9 @@ class Wizard(unittest.TestCase):
 
     def test_literal_or_closed_child_comments_do_not_block_append(self):
         cases = (
+            "\ufeff1. Not a list in the generated section.\n    <!-- escaped there\n",
+            "987654321. Existing task.\n          <!-- indentation gap\n",
+            "1. Existing task.\n       <!-- literal indented code\n",
             "\ufeff- Not a list in the generated section.\n    <!-- escaped there\n",
             "\ufeff+ Not a list in the generated section.\n     <!-- escaped there\n",
             "- Existing task.\n      <!-- not a raw block\n",
