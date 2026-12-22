@@ -372,6 +372,7 @@ pub(crate) fn sync_sources(root: &Path, body: &str, manifest: &str) -> Result<Ve
     let mut new_index = INDEX_HEADER.to_owned();
     for (id, desc) in &entries {
         let src = source(root, &format!(".skillstencil/skills/{id}.md"))?;
+        crate::adapters::refuse_legacy_claude_command(root, id)?;
         for a in ADAPTERS {
             let path = format!("{}/{id}/SKILL.md", a.skills);
             check_skill_dir(root, &path)?;
