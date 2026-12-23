@@ -339,10 +339,16 @@ class Wizard(unittest.TestCase):
             self.put(f".skillstencil/skills/{skill}.md", f"Read notes for {skill}.\n")
         before = snapshot(self.root)
         with Terminal(self.root, size=(12, 32)) as t:
-            self.preview(t, "List the test results.")
-            self.assertIn(b"Write 132 files?", t.output)
+            self.start(t, "List the test results.")
+            t.until("Review first [a/v/e/N]:")
+            self.assertIn(b"Preview: 132 file change(s).", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(snapshot(self.root), before)
             t.output = b""
             t.send("v\n")
+            t.until("File number (Enter: back):")
+            t.output = b""
+            t.send("l\n")
             t.until("File number (Enter: back):")
             numbered = [row for row in t.output.splitlines()
                         if row.partition(b". ")[0].isdigit()]
@@ -483,6 +489,262 @@ class Wizard(unittest.TestCase):
             t.until("project changed since preview")
             t.exit(2)
         self.assertEqual(snapshot(self.root), changed)
+
+    @staticmethod
+    def diff_blocks(output):
+        """Actual preview hunks; normalize only sync's extra header space/PTY EOL."""
+        blocks = []
+        for row in output.splitlines():
+            if row.startswith((b"create  ", b"update  ")):
+                action, path = row.split(None, 1)
+                blocks.append([action + b"  " + path])
+            elif blocks and row.startswith((b"  @@ from line ", b"+", b"-", b"  (no final newline)")):
+                blocks[-1].append(row)
+        return blocks
+
+    def large_plan_fixture(self, count):
+        original = "# Project rules\n- Read the test notes.\n"
+        ids = [f"review-{i:02}" for i in range(count)]
+        self.put(".skillstencil/rules.md", original)
+        self.put(".skillstencil/skills.tsv", "".join(f"{i}\tReview test notes.\n" for i in ids))
+        for skill in ids:
+            self.put(f".skillstencil/skills/{skill}.md", f"Read notes for {skill}.\n")
+        return original
+
+    def test_large_plan_requires_explicit_full_reveal_and_preserves_frozen_diffs(self):
+        rule = "List the frozen test results."
+        original = self.large_plan_fixture(9)
+        before = snapshot(self.root)
+        # Ordinary sync in a separate disposable project is an independent
+        # oracle for every generated diff, including its order.
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "project"
+            shutil.copytree(self.root, shadow)
+            (shadow / ".skillstencil/rules.md").write_text(original + f"- {rule}\n")
+            sync = subprocess.run([BIN, "sync"], cwd=shadow, capture_output=True, check=True, timeout=10)
+        expected = [[b"update  .skillstencil/rules.md", b"  @@ from line 3 @@", f"+- {rule}".encode()]]
+        expected.extend(self.diff_blocks(sync.stdout))
+        self.assertEqual(len(expected), 22)
+        self.assertEqual(len({b[0] for b in expected}), 22)
+        self.assertEqual(snapshot(self.root), before)
+        summary = "Review first [a/v/e/N]:"
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rule)
+            t.until(summary)
+            self.assertIn(b"Large preview: summary only.", t.output)
+            self.assertIn(b"Preview: 22 file change(s). Nothing written.", t.output)
+            self.assertIn(b"Create: 21  Update: 1", t.output)
+            menu = [row.rstrip() for row in t.output.splitlines()[-5:]]
+            self.assertTrue(all(len(row) <= 32 for row in menu), menu)
+            self.assertEqual(menu[-1], b"Review first [a/v/e/N]:")
+            self.assertEqual(self.diff_blocks(t.output), [])
+            self.assertNotIn(b"[y/N]", t.output)
+            for early in ("y", "YeS"):
+                t.output = b""
+                t.send(early + "\n")
+                t.until(summary)
+                self.assertIn(b"Show all diffs with a first.", t.output)
+                self.assertEqual(self.diff_blocks(t.output), [])
+                self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            numbered = [row for row in t.output.splitlines() if row.partition(b". ")[0].isdigit()]
+            self.assertEqual(numbered, [f"{i}. ".encode() + block[0].split(b"  ", 1)[1]
+                                        for i, block in enumerate(expected, 1)])
+            desired = [row for row in numbered if b"/review-03/" in row]
+            self.assertEqual(len(desired), 2)
+            t.output = b""
+            t.send("f ReViEw-03\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual([r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()], desired)
+            for entry in ("y", "a", "999"):
+                t.output = b""
+                t.send(entry + "\n")
+                t.until("File number (Enter: back):")
+                self.assertIn(b"Choose a listed file number.", t.output)
+                self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+            for row in desired:
+                number = int(row.partition(b". ")[0])
+                t.output = b""
+                t.send(f"{number}\n")
+                t.until("File number (Enter: back):")
+                self.assertEqual(self.diff_blocks(t.output), [expected[number - 1]])
+                self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("\n")
+            t.until(summary)
+            self.assertNotIn(b"[y/N]", t.output)
+            t.output = b""
+            t.send("yes\n")
+            t.until(summary)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("ALL\n")
+            t.until("Write 22 files? [y/N]")
+            self.assertIn(b"Full preview: 22 file change(s). Nothing written.", t.output)
+            self.assertEqual(self.diff_blocks(t.output), expected)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            t.output = b""
+            t.send("\n")
+            t.until("Write 22 files? [y/N]")
+            self.assertEqual(snapshot(self.root), before)
+            t.send("yes\n")
+            t.until("Applied 22 file change(s).")
+            t.exit()
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_text(), original + f"- {rule}\n")
+        self.command("doctor")
+
+    def test_large_plan_edit_resets_reveal_and_stale_plan_never_writes(self):
+        self.large_plan_fixture(8)
+        before = snapshot(self.root)
+        summary = "Review first [a/v/e/N]:"
+        prompt = "Replacement rule (one line; Enter to cancel):"
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, "First draft to discard.")
+            t.until(summary)
+            t.output = b""
+            t.send("e\n")
+            t.until(prompt)
+            t.output = b""
+            t.send("Second draft to discard.\n")
+            t.until(summary)
+            self.assertEqual(self.diff_blocks(t.output), [])
+            t.output = b""
+            t.send("a\n")
+            t.until("[y/N]")
+            self.assertNotIn(b"First draft to discard.", t.output)
+            self.assertIn(b"+- Second draft to discard.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("edit\n")
+            t.until(prompt)
+            t.output = b""
+            t.send("Third draft, not yet saved.\n")
+            t.until(summary)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(self.diff_blocks(t.output), [])
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("yes\n")
+            t.until(summary)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            # A concurrent edit cannot change the displayed frozen plan or
+            # be accidentally committed when the old plan is confirmed.
+            self.put(".skillstencil/skills/review-03.md", "Another editor changed this body.\n")
+            changed = snapshot(self.root)
+            t.output = b""
+            t.send("a\n")
+            t.until("[y/N]")
+            self.assertIn(b"+Read notes for review-03.", t.output)
+            self.assertNotIn(b"Another editor changed this body.", t.output)
+            self.assertIn(b"+- Third draft, not yet saved.", t.output)
+            self.assertNotIn(b"Second draft to discard.", t.output)
+            self.assertEqual(snapshot(self.root), changed)
+            t.send("y\n")
+            t.until("project changed since preview")
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), changed)
+
+    def test_large_plan_path_threshold_is_strictly_above_sixteen(self):
+        for count in (16, 17):
+            with self.subTest(changes=count), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                self.large_plan_fixture(7)
+                self.command("sync", "--apply")
+                generated = sorted(self.root.glob(".agents/skills/*/SKILL.md"))
+                generated.extend(sorted(self.root.glob(".claude/skills/*/SKILL.md")))
+                self.assertEqual(len(generated), 14)
+                # Three rules copies change; missing generated copies make
+                # exactly the remainder. Inventory is stable.
+                for path in generated[:count - 3]:
+                    path.unlink()
+                before = snapshot(self.root)
+                with Terminal(self.root, size=(12, 32)) as t:
+                    self.start(t, "List the checked platforms.")
+                    t.until(f"Preview: {count} file change(s).")
+                    if count == 16:
+                        t.until("Write 16 files? [y/N]")
+                        self.assertEqual(len(self.diff_blocks(t.output)), 16)
+                        self.assertNotIn(b"summary only", t.output)
+                    else:
+                        t.until("Review first [a/v/e/N]:")
+                        self.assertEqual(self.diff_blocks(t.output), [])
+                        self.assertNotIn(b"[y/N]", t.output)
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("\n")
+                    t.until("Cancelled. Nothing written.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_large_plan_utf8_diff_byte_threshold_is_strictly_above_16_kib(self):
+        path = ".claude/skills/review-00/SKILL.md"
+        def create_block(data):
+            return [f"create  {path}".encode(), b"  @@ from line 1 @@",
+                    *[b"+" + row for row in data.splitlines()]]
+        def byte_count(block):
+            return len(b"\n".join(block) + b"\n")
+        for total in (16 * 1024, 16 * 1024 + 1):
+            with self.subTest(diff_bytes=total), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                self.large_plan_fixture(1)
+                self.command("sync", "--apply")
+                target = self.root / path
+                padding = total - byte_count(create_block(target.read_bytes()))
+                self.assertGreater(padding, 0)
+                # Hangul takes three UTF-8 bytes. Count rendered bytes, not
+                # characters or the size of a generated file.
+                body = "Read notes for review-00." + "가" * (padding // 3) + "x" * (padding % 3) + "\n"
+                self.put(".skillstencil/skills/review-00.md", body)
+                self.command("sync", "--apply")
+                expected = create_block(target.read_bytes())
+                self.assertEqual(byte_count(expected), total)
+                target.unlink()
+                before = snapshot(self.root)
+                with Terminal(self.root, size=(24, 80)) as t:
+                    self.start(t, "")
+                    t.until("Preview: 1 file change(s).")
+                    if total == 16 * 1024:
+                        t.until("Write 1 file? [y/N]")
+                        self.assertNotIn(b"summary only", t.output)
+                    else:
+                        t.until("Review first [a/v/e/N]:")
+                        self.assertEqual(self.diff_blocks(t.output), [])
+                        self.assertNotIn(b"[y/N]", t.output)
+                        t.output = b""
+                        t.send("a\n")
+                        t.until("Write 1 file? [y/N]")
+                    self.assertEqual(self.diff_blocks(t.output), [expected])
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("\n")
+                    t.until("Cancelled. Nothing written.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_large_unchanged_content_keeps_a_small_real_diff_inline(self):
+        self.put(".skillstencil/rules.md", "# Project rules\n- Existing rule.\n")
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            self.put(name, "# Handwritten notes\n" + "unchanged " * 2300 + "body.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.preview(t, "List the checked platforms.")
+            self.assertNotIn(b"summary only", t.output)
+            self.assertEqual(len(self.diff_blocks(t.output)), 3)
+            self.assertNotIn(b"unchanged unchanged", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
 
     def test_empty_first_rule_cancels(self):
         with Terminal(self.root) as t:

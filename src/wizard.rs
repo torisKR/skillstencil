@@ -5,7 +5,7 @@ use crate::{
     onboarding, profile, render, Target,
 };
 use std::{
-    io::{BufRead, Read, Write},
+    io::{self, BufRead, Read, Write},
     path::Path,
 };
 
@@ -174,6 +174,125 @@ fn list_files(
     Ok(())
 }
 
+const LARGE_FILE_COUNT: usize = 16;
+const LARGE_DIFF_BYTES: usize = 16 * 1024;
+
+// Count the exact bytes of the per-file preview without storing or printing
+// its contents. Stop once the threshold is exceeded.
+#[derive(Default)]
+struct PreviewBytes(usize);
+
+impl Write for PreviewBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn large_preview(changes: &[&Target]) -> Result<bool, String> {
+    if changes.len() > LARGE_FILE_COUNT {
+        return Ok(true);
+    }
+    let mut size = PreviewBytes::default();
+    for t in changes {
+        show_change(&mut size, t)?;
+        if size.0 > LARGE_DIFF_BYTES {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+enum SummaryChoice {
+    Reveal,
+    Edit,
+    Cancel,
+}
+
+// There is deliberately no write action here. A large summary is not the
+// actual patch, even when the user has inspected selected files.
+fn summary_choice(
+    changes: &[&Target],
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<SummaryChoice, String> {
+    loop {
+        show(
+            out,
+            format_args!(
+                "\nAll diffs: type a, then Enter.\nView files: type v, then Enter.\nNew draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [a/v/e/N]: "
+            ),
+        )?;
+        let choice = answer(input)?.unwrap_or_default().to_ascii_lowercase();
+        match choice.as_str() {
+            "a" | "all" | "show all" => return Ok(SummaryChoice::Reveal),
+            "e" | "edit" => return Ok(SummaryChoice::Edit),
+            "v" | "view" => {
+                if !view_files(changes, input, out)? {
+                    return Ok(SummaryChoice::Cancel);
+                }
+            }
+            "y" | "yes" => show(out, format_args!("Show all diffs with a first.\n"))?,
+            _ => return Ok(SummaryChoice::Cancel),
+        }
+    }
+}
+
+// Return true for Back, false for cancellation (including EOF).
+fn view_files(
+    changes: &[&Target],
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<bool, String> {
+    list_files(out, changes, None)?;
+    loop {
+        show(
+            out,
+            format_args!("f TEXT: find; l: list; n: cancel\nFile number (Enter: back): "),
+        )?;
+        let Some(entry) = answer(input)? else {
+            return Ok(false);
+        };
+        if entry.is_empty() {
+            return Ok(true);
+        }
+        if entry.eq_ignore_ascii_case("n") || entry.eq_ignore_ascii_case("no") {
+            return Ok(false);
+        }
+        if entry.eq_ignore_ascii_case("l") || entry.eq_ignore_ascii_case("list") {
+            list_files(out, changes, None)?;
+            continue;
+        }
+        let mut words = entry.splitn(2, char::is_whitespace);
+        if words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("f") || word.eq_ignore_ascii_case("find"))
+        {
+            let filter = words.next().unwrap_or_default().trim();
+            if filter.is_empty() {
+                show(out, format_args!("Enter f TEXT to find a path.\n"))?;
+            } else {
+                list_files(out, changes, Some(filter))?;
+            }
+            continue;
+        }
+        let selected = entry
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| changes.get(i));
+        if let Some(t) = selected {
+            show_change(out, t)?;
+        } else {
+            show(out, format_args!("Choose a listed file number.\n"))?;
+        }
+    }
+}
+
 fn write_choice(
     changes: &[&Target],
     input: &mut impl BufRead,
@@ -195,50 +314,35 @@ fn write_choice(
         {
             return Ok(choice);
         }
-
-        list_files(out, changes, None)?;
-        loop {
-            show(
-                out,
-                format_args!("f TEXT: find; l: list; n: cancel\nFile number (Enter: back): "),
-            )?;
-            let Some(entry) = answer(input)? else {
-                return Ok(None);
-            };
-            if entry.is_empty() {
-                break;
-            }
-            if entry.eq_ignore_ascii_case("n") || entry.eq_ignore_ascii_case("no") {
-                return Ok(None);
-            }
-            if entry.eq_ignore_ascii_case("l") || entry.eq_ignore_ascii_case("list") {
-                list_files(out, changes, None)?;
-                continue;
-            }
-            let mut words = entry.splitn(2, char::is_whitespace);
-            if words.next().is_some_and(|word| {
-                word.eq_ignore_ascii_case("f") || word.eq_ignore_ascii_case("find")
-            }) {
-                let filter = words.next().unwrap_or_default().trim();
-                if filter.is_empty() {
-                    show(out, format_args!("Enter f TEXT to find a path.\n"))?;
-                } else {
-                    list_files(out, changes, Some(filter))?;
-                }
-                continue;
-            }
-            let selected = entry
-                .parse::<usize>()
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .and_then(|i| changes.get(i));
-            if let Some(t) = selected {
-                show_change(out, t)?;
-            } else {
-                show(out, format_args!("Choose a listed file number.\n"))?;
-            }
+        if !view_files(changes, input, out)? {
+            return Ok(None);
         }
     }
+}
+
+fn review_notes(
+    root: &Path,
+    plan: &[Target],
+    changes: &[&Target],
+    out: &mut impl Write,
+) -> Result<(), String> {
+    if changes
+        .iter()
+        .any(|t| t.path == profile::RULES && t.old.is_none())
+    {
+        show(
+            out,
+            format_args!(
+                "\nEdit: {rules}\n\
+                 For Codex: AGENTS.md\n\
+                 For Claude Code: CLAUDE.md\n\
+                 Two .tsv files list skills.\n\
+                 This step installs no skills.\n",
+                rules = profile::RULES
+            ),
+        )?;
+    }
+    doctor::codex_notes(root, plan, out).map_err(|e| e.to_string())
 }
 
 fn review_rule(
@@ -253,9 +357,8 @@ fn review_rule(
         .filter(|t| t.old.as_ref() != Some(&t.new))
         .collect();
     // Visibility notes are advisory, including when the files already match.
-    let show_notes = |out: &mut _| doctor::codex_notes(root, &plan, out).map_err(|e| e.to_string());
     if changes.is_empty() {
-        show_notes(&mut out)?;
+        review_notes(root, &plan, &changes, &mut out)?;
         show(
             &mut out,
             format_args!("Already up to date. Nothing written.\n"),
@@ -269,26 +372,33 @@ fn review_rule(
             changes.len()
         ),
     )?;
+    if large_preview(&changes)? {
+        let creates = changes.iter().filter(|t| t.old.is_none()).count();
+        let updates = changes.len() - creates;
+        show(
+            &mut out,
+            format_args!("Large preview: summary only.\nCreate: {creates}  Update: {updates}\n"),
+        )?;
+        review_notes(root, &plan, &changes, &mut out)?;
+        match summary_choice(&changes, &mut input, &mut out)? {
+            SummaryChoice::Edit => return Ok(Review::Edit),
+            SummaryChoice::Cancel => {
+                show(&mut out, format_args!("Cancelled. Nothing written.\n"))?;
+                return Ok(Review::Finished);
+            }
+            SummaryChoice::Reveal => show(
+                &mut out,
+                format_args!(
+                    "\nFull preview: {} file change(s). Nothing written.\n",
+                    changes.len()
+                ),
+            )?,
+        }
+    }
     for t in &changes {
         show_change(&mut out, t)?;
     }
-    if changes
-        .iter()
-        .any(|t| t.path == profile::RULES && t.old.is_none())
-    {
-        show(
-            &mut out,
-            format_args!(
-                "\nEdit: {rules}\n\
-                 For Codex: AGENTS.md\n\
-                 For Claude Code: CLAUDE.md\n\
-                 Two .tsv files list skills.\n\
-                 This step installs no skills.\n",
-                rules = profile::RULES
-            ),
-        )?;
-    }
-    show_notes(&mut out)?;
+    review_notes(root, &plan, &changes, &mut out)?;
     let choice = write_choice(&changes, &mut input, &mut out)?.unwrap_or_default();
     if choice.eq_ignore_ascii_case("e") || choice.eq_ignore_ascii_case("edit") {
         return Ok(Review::Edit);
@@ -321,7 +431,36 @@ fn review_rule(
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, has_rule, rule_body};
+    use super::{answer, has_rule, large_preview, rule_body, show_change, LARGE_DIFF_BYTES};
+    use crate::Target;
+
+    #[test]
+    fn large_preview_limits_are_inclusive_and_measure_actual_diff_bytes() {
+        let mut target = Target {
+            path: "AGENTS.md".into(),
+            old: None,
+            new: "x\n".into(),
+        };
+        assert!(!large_preview(&[&target; 16]).unwrap());
+        assert!(large_preview(&[&target; 17]).unwrap());
+
+        let mut rendered = Vec::new();
+        show_change(&mut rendered, &target).unwrap();
+        let overhead = rendered.len() - 1;
+        target.new = format!("{}\n", "x".repeat(LARGE_DIFF_BYTES - overhead));
+        rendered.clear();
+        show_change(&mut rendered, &target).unwrap();
+        assert_eq!(rendered.len(), LARGE_DIFF_BYTES);
+        assert!(!large_preview(&[&target]).unwrap());
+        target.new.insert(0, 'x');
+        assert!(large_preview(&[&target]).unwrap());
+
+        // Count the diff, not the size of an unchanged handwritten prefix.
+        let prefix = "old note\n".repeat(4096);
+        target.old = Some(format!("{prefix}old rule\n"));
+        target.new = format!("{prefix}new rule\n");
+        assert!(!large_preview(&[&target]).unwrap());
+    }
 
     #[test]
     fn only_a_single_separated_unordered_marker_is_presentation() {
