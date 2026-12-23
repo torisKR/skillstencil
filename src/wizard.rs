@@ -541,10 +541,35 @@ fn show_change(out: &mut impl Write, t: &Target) -> Result<(), String> {
     diff(out, t.old.as_deref().unwrap_or(""), &t.new).map_err(|e| e.to_string())
 }
 
-fn list_files(out: &mut impl Write, changes: &[&Target]) -> Result<(), String> {
-    show(out, format_args!("\nRead-only file review:\n"))?;
+// All paths in a frozen plan use ASCII and forward slashes, even on Windows.
+// A filter is only a display aid; the file numbers remain those of the plan.
+fn list_files(
+    out: &mut impl Write,
+    changes: &[&Target],
+    filter: Option<&str>,
+) -> Result<(), String> {
+    let needle = filter.map(|s| s.replace('\\', "/").to_ascii_lowercase());
+    if needle.is_some() {
+        show(out, format_args!("\nMatching paths (same numbers):\n"))?;
+    } else {
+        show(out, format_args!("\nRead-only file review:\n"))?;
+    }
+    let mut found = false;
     for (index, t) in changes.iter().enumerate() {
+        if needle
+            .as_ref()
+            .is_some_and(|s| !t.path.to_ascii_lowercase().contains(s))
+        {
+            continue;
+        }
+        found = true;
         writeln!(out, "{}. {}", index + 1, t.path).map_err(|e| e.to_string())?;
+    }
+    if !found && needle.is_some() {
+        show(
+            out,
+            format_args!("No matching paths.\nTry f TEXT or l for all.\n"),
+        )?;
     }
     Ok(())
 }
@@ -571,11 +596,11 @@ fn write_choice(
             return Ok(choice);
         }
 
-        list_files(out, changes)?;
+        list_files(out, changes, None)?;
         loop {
             show(
                 out,
-                format_args!("l: list files. n: cancel.\nFile number (Enter: back): "),
+                format_args!("f TEXT: find; l: list; n: cancel\nFile number (Enter: back): "),
             )?;
             let Some(entry) = answer(input)? else {
                 return Ok(None);
@@ -587,7 +612,19 @@ fn write_choice(
                 return Ok(None);
             }
             if entry.eq_ignore_ascii_case("l") || entry.eq_ignore_ascii_case("list") {
-                list_files(out, changes)?;
+                list_files(out, changes, None)?;
+                continue;
+            }
+            let mut words = entry.splitn(2, char::is_whitespace);
+            if words.next().is_some_and(|word| {
+                word.eq_ignore_ascii_case("f") || word.eq_ignore_ascii_case("find")
+            }) {
+                let filter = words.next().unwrap_or_default().trim();
+                if filter.is_empty() {
+                    show(out, format_args!("Enter f TEXT to find a path.\n"))?;
+                } else {
+                    list_files(out, changes, Some(filter))?;
+                }
                 continue;
             }
             let selected = entry
