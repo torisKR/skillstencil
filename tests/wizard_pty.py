@@ -2457,6 +2457,75 @@ class Wizard(unittest.TestCase):
                     if resolved:
                         self.command("doctor")
 
+    def test_verified_existing_case_pair_blocks_wizard_and_undo_rebuild(self):
+        for adapter in (".agents/skills", ".claude/skills"):
+            for stage in ("first", "confirm", "undo"):
+                with self.subTest(adapter=adapter, stage=stage), tempfile.TemporaryDirectory() as tmp:
+                    self.root = Path(tmp).resolve()
+                    self.command("init", "--apply")
+                    self.command("sync", "--apply")
+                    parent = self.root / adapter
+                    canonical = parent / "review-patch"
+                    alias = parent / "Review-Patch"
+                    original = (canonical / "SKILL.md").read_bytes()
+
+                    def duplicate():
+                        try:
+                            alias.mkdir()
+                        except FileExistsError:
+                            # Native case-insensitive resolution is not a
+                            # second actual folder entry.
+                            self.assertNotIn(alias.name, [p.name for p in parent.iterdir()])
+                            self.assertEqual((alias / "SKILL.md").read_bytes(), original)
+                            return False
+                        (alias / "SKILL.md").write_bytes(original)
+                        self.assertTrue({alias.name, canonical.name}.issubset(p.name for p in parent.iterdir()))
+                        return True
+
+                    diagnostic = (f"{adapter}/Review-Patch/SKILL.md: retained managed skill in a separate case-variant "
+                                  f"folder alongside existing canonical destination {adapter}/review-patch/SKILL.md.")
+                    if stage == "first":
+                        distinct = duplicate()
+                    with Terminal(self.root) as t:
+                        if stage == "first":
+                            before = snapshot(self.root)
+                            self.start(t, "Check the first draft.")
+                        else:
+                            self.preview(t, "Check the first draft.")
+                            if stage == "undo":
+                                t.send("m\n")
+                                t.until(self.BATCH_ADD)
+                                t.output = b""
+                                t.send("Check the second draft.\n")
+                                t.until("[y/N]")
+                            distinct = duplicate()
+                            before = snapshot(self.root)
+                            t.output = b""
+                            t.send("u\n" if stage == "undo" else "y\n")
+                        if distinct:
+                            t.until(diagnostic)
+                            t.exit(2)
+                            self.assertIn(b"No files changed.", t.output)
+                            self.assertNotIn(b"[y/N]", t.output)
+                            self.assertNotIn(b"Applied", t.output)
+                        elif stage == "confirm":
+                            # Nothing distinct was created; the previously
+                            # reviewed rule-only apply remains valid.
+                            t.until("Applied 3 file change(s)")
+                            t.exit()
+                        else:
+                            t.until("[y/N]")
+                            t.send("\n")
+                            t.until("Cancelled.")
+                            t.exit()
+                        if distinct or stage != "confirm":
+                            self.assertEqual(snapshot(self.root), before)
+                    if distinct:
+                        self.assertEqual((canonical / "SKILL.md").read_bytes(), original)
+                        self.assertEqual((alias / "SKILL.md").read_bytes(), original)
+                        alias.rename(self.root / "owner-retained-skill")
+                    self.command("doctor")
+
     def test_input_conflict_or_link_prevents_partial_application(self):
         for case in ("invalid-existing", "skill-collision", "symlink", "orphan", "edited", "partial", "invalid-entry"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as sub:
