@@ -99,3 +99,42 @@ fn connect_rejects_junctions_in_project_root_and_output_paths() {
     assert_eq!(fs::read_dir(&agent_target).unwrap().count(), 0);
     assert_eq!(fs::read_dir(&nested).unwrap().count(), 1);
 }
+
+#[test]
+fn all_commands_reject_a_final_root_junction_with_trailing_separators() {
+    let workspace = Workspace::new();
+    let project = workspace.0.join("project");
+    fs::create_dir(&project).unwrap();
+    let alias = Workspace::junction(&workspace.0, "alias", "project");
+    for suffix in ["", "\\", "\\."] {
+        let mut spelling = alias.0.as_os_str().to_owned();
+        spelling.push(suffix);
+        for command in ["init", "connect"] {
+            let out = cli(Path::new(&spelling), command);
+            assert_eq!(out.status.code(), Some(2), "{command} {suffix:?}: {out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(!project.join(".skillstencil").exists());
+            assert!(!project.join(".agents").exists());
+            assert!(!project.join(".claude").exists());
+        }
+    }
+    let init = cli(&project, "init");
+    assert!(init.status.success(), "{init:?}");
+    for suffix in ["", "\\", "\\."] {
+        let mut spelling = alias.0.as_os_str().to_owned();
+        spelling.push(suffix);
+        let out = cli(Path::new(&spelling), "sync");
+        assert_eq!(out.status.code(), Some(2), "{suffix:?}: {out:?}");
+        let out = Command::new(env!("CARGO_BIN_EXE_skillstencil"))
+            .args(["doctor", "--root"])
+            .arg(&spelling)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{suffix:?}: {out:?}");
+        assert!(!project.join("AGENTS.md").exists());
+        assert!(!project.join("CLAUDE.md").exists());
+        assert!(!project.join(".agents").exists());
+        assert!(!project.join(".claude").exists());
+        assert!(!project.join(".skillstencil/generated.tsv").exists());
+    }
+}
