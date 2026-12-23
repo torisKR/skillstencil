@@ -413,9 +413,7 @@ fn review_rule(
             "project changed since preview; run skillstencil again. Nothing written".into(),
         );
     }
-    for t in &changes {
-        fs_guard::write(root, &t.path, t.old.as_deref(), &t.new)?;
-    }
+    fs_guard::apply_plan(root, &plan)?;
     show(
         &mut out,
         format_args!(
