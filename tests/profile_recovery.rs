@@ -535,3 +535,120 @@ fn valid_inventory_scan_does_not_follow_unlisted_skill_links() {
         );
     }
 }
+
+#[test]
+fn malformed_inventory_cannot_authorize_recreating_missing_sample() {
+    const INDEX: &str = ".skillstencil/generated.tsv";
+    for (corruption, ending) in [
+        ("space", "\n"),
+        ("space", "\r\n"),
+        ("case", "\n"),
+        ("header", "\n"),
+        ("bom", "\r\n"),
+        ("duplicate", "\n"),
+        ("blank", "\n"),
+        ("too-many", "\n"),
+    ] {
+        let r = Repo::managed();
+        let original = fs::read(r.0.join(SKILL)).unwrap();
+        let inventory = fs::read_to_string(r.0.join(INDEX)).unwrap();
+        fs::remove_file(r.0.join(SKILL)).unwrap();
+        for dir in [".agents", ".claude"] {
+            fs::remove_file(r.0.join(format!("{dir}/skills/review-patch/SKILL.md"))).unwrap();
+        }
+        let malformed = match corruption {
+            "space" => inventory.replace("review-patch\n", "review-patch \n"),
+            "case" => inventory.replace("review-patch\n", "Review-patch\n"),
+            "header" => inventory.replace("inventory v1", "inventory v2"),
+            "bom" => format!("\u{feff}{inventory}"),
+            "duplicate" => format!("{inventory}review-patch\n"),
+            "too-many" => (0..64).fold(inventory.clone(), |mut text, n| {
+                text.push_str(&format!("skill-{n}\n"));
+                text
+            }),
+            _ => format!("{inventory}\n"),
+        };
+        fs::write(r.0.join(INDEX), malformed.replace('\n', ending)).unwrap();
+        let before = snapshot(&r.0);
+        let expected = if matches!(corruption, "header" | "bom") {
+            "unrecognized inventory"
+        } else {
+            "invalid generated inventory"
+        };
+        for args in [
+            &["init"][..],
+            &["init", "--apply"],
+            &["doctor"],
+            &["sync"],
+            &["sync", "--apply"],
+        ] {
+            let msg = r.run(args, 2);
+            assert!(msg.contains(expected), "{corruption}: {msg}");
+            assert!(msg.contains(INDEX) && msg.contains("Restore"));
+            assert_eq!(snapshot(&r.0), before);
+        }
+        assert!(!r.0.join(SKILL).exists());
+
+        // Restoring only the inventory still requires the actual custom source.
+        for ending in ["\n", "\r\n"] {
+            let restored_inventory = inventory.replace('\n', ending);
+            fs::write(r.0.join(INDEX), restored_inventory).unwrap();
+            let before = snapshot(&r.0);
+            for args in [&["init"][..], &["init", "--apply"]] {
+                let msg = r.run(args, 2);
+                assert!(msg.contains(SKILL) && msg.contains("Restore"));
+                assert_eq!(snapshot(&r.0), before);
+            }
+        }
+        fs::write(r.0.join(SKILL), original).unwrap();
+        r.run(&["sync", "--apply"], 0);
+        r.run(&["doctor"], 0);
+    }
+}
+
+#[test]
+fn valid_unrelated_inventory_allows_a_never_rendered_sample_to_be_initialized() {
+    const INDEX: &str = ".skillstencil/generated.tsv";
+    for ending in ["\n", "\r\n"] {
+        let r = Repo::new();
+        fs::create_dir_all(r.0.join(".skillstencil/skills")).unwrap();
+        fs::write(r.0.join(RULES), "Keep our release checklist.\n").unwrap();
+        let catalog = "keep-check\tCheck our release.\n";
+        fs::write(r.0.join(CATALOG), catalog).unwrap();
+        fs::write(
+            r.0.join(".skillstencil/skills/keep-check.md"),
+            "Check our release.\n",
+        )
+        .unwrap();
+        r.run(&["sync", "--apply"], 0);
+        let inventory = fs::read_to_string(r.0.join(INDEX))
+            .unwrap()
+            .replace('\n', ending);
+        fs::write(r.0.join(INDEX), &inventory).unwrap();
+        fs::write(
+            r.0.join(CATALOG),
+            format!("{catalog}review-patch\tReview a patch.\n"),
+        )
+        .unwrap();
+        let before = snapshot(&r.0);
+        assert!(r.run(&["init"], 0).contains(SKILL));
+        assert_eq!(snapshot(&r.0), before);
+        r.run(&["init", "--apply"], 0);
+        assert!(r.0.join(SKILL).is_file());
+        assert_eq!(fs::read(r.0.join(INDEX)).unwrap(), inventory.as_bytes());
+        r.run(&["sync", "--apply"], 0);
+        r.run(&["doctor"], 0);
+    }
+}
+
+#[test]
+fn init_does_not_read_inventory_for_a_sample_that_already_exists() {
+    const INDEX: &str = ".skillstencil/generated.tsv";
+    let r = Repo::managed();
+    fs::write(r.0.join(INDEX), "Invalid inventory.\n").unwrap();
+    let before = snapshot(&r.0);
+    r.run(&["init"], 0);
+    r.run(&["init", "--apply"], 0);
+    assert_eq!(snapshot(&r.0), before);
+    assert!(r.run(&["doctor"], 2).contains("unrecognized inventory"));
+}
