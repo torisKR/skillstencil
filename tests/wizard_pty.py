@@ -330,6 +330,101 @@ class Wizard(unittest.TestCase):
                 t.exit()
                 self.assertEqual(snapshot(self.root), {})
 
+    def test_find_paths_in_large_preview_preserves_original_numbers(self):
+        # A valid maximum-size catalog can produce 132 changed file paths.
+        self.put(".skillstencil/rules.md", "# Project rules\n- Read the test notes.\n")
+        ids = [f"review-{i:02}" for i in range(64)]
+        self.put(".skillstencil/skills.tsv", "".join(f"{i}\tReview test notes.\n" for i in ids))
+        for skill in ids:
+            self.put(f".skillstencil/skills/{skill}.md", f"Read notes for {skill}.\n")
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.preview(t, "List the test results.")
+            self.assertIn(b"Write 132 files?", t.output)
+            t.output = b""
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            numbered = [row for row in t.output.splitlines()
+                        if row.partition(b". ")[0].isdigit()]
+            self.assertEqual(len(numbered), 132)
+            self.assertIn(b"f TEXT: find; l: list; n: cancel", t.output)
+            desired = [row for row in numbered if b"/review-31/" in row]
+            self.assertEqual(len(desired), 2)
+            self.assertNotIn(desired[0], t.output.splitlines()[-12:])
+            for command, expected in (
+                ("f ReViEw-31", desired),
+                (r"FIND .AGENTS\skills\review-31", desired[:1]),
+                ("f 테스트", []),
+                ("f nonexistent", []),
+            ):
+                with self.subTest(command=command):
+                    t.output = b""
+                    t.send(command + "\n")
+                    t.until("File number (Enter: back):")
+                    shown = [row for row in t.output.splitlines()
+                             if row.partition(b". ")[0].isdigit()]
+                    self.assertEqual(shown, expected)
+                    self.assertIn(b"Matching paths (same numbers):", t.output)
+                    if not expected:
+                        self.assertIn(b"No matching paths.", t.output)
+                        self.assertIn(b"Try f TEXT or l for all.", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertEqual(snapshot(self.root), before)
+            for invalid, message in (("f", "Enter f TEXT"), ("y", "Choose a listed file number.")):
+                t.output = b""
+                t.send(invalid + "\n")
+                t.until("File number (Enter: back):")
+                self.assertIn(message.encode(), t.output)
+                self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("l\n")
+            t.until("File number (Enter: back):")
+            shown = [row for row in t.output.splitlines() if row.partition(b". ")[0].isdigit()]
+            self.assertEqual(shown, numbered)
+            t.output = b""
+            t.send("f review-31\n")
+            t.until("File number (Enter: back):")
+            for row in desired:
+                index, path = row.split(b". ", 1)
+                t.output = b""
+                t.send(index.decode() + "\n")
+                t.until("File number (Enter: back):")
+                self.assertIn(b"create  " + path, t.output)
+                self.assertIn(b"Read notes for review-31.", t.output)
+                self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("n\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_find_then_back_requires_top_level_write_confirmation(self):
+        rule = "List the checked platforms."
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.preview(t, rule)
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            t.output = b""
+            t.send("f agents.md\n")
+            t.until("File number (Enter: back):")
+            self.assertIn(b"3. AGENTS.md", t.output)
+            self.assertEqual(snapshot(self.root), {})
+            t.output = b""
+            t.send("3\n")
+            t.until("File number (Enter: back):")
+            self.assertIn(b"create  AGENTS.md", t.output)
+            self.assertEqual(snapshot(self.root), {})
+            t.output = b""
+            t.send("\n")
+            t.until("Write 5 files? [y/N]")
+            self.assertEqual(snapshot(self.root), {})
+            t.send("yes\n")
+            t.until("Applied 5 file change(s).")
+            t.exit()
+        self.assertIn(rule, (self.root / "AGENTS.md").read_text())
+        self.command("doctor")
+
     def test_read_only_view_can_cancel_or_reenter_the_write_decision(self):
         self.put("AGENTS.md", "My handwritten notes.\r\n")
         before = snapshot(self.root)
