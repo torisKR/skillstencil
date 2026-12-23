@@ -149,6 +149,12 @@ fn managed_skill_trailer(path: &Path) -> Result<bool, String> {
             return Ok(false);
         }
     }
+    #[cfg(windows)]
+    if fs_guard::windows_hard_linked(path)
+        .map_err(|e| format!("{path:?}: could not verify hard-link count: {e}"))?
+    {
+        return Ok(false);
+    }
     let amount = md.len().min(MAX as u64) as usize;
     let mut tail = [0; MAX];
     let mut file = fs::File::open(path).map_err(|e| format!("{path:?}: {e}"))?;
