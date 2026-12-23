@@ -1096,11 +1096,15 @@ class Wizard(unittest.TestCase):
     BATCH_ADD = "Additional rule (one line; Enter to keep draft):"
     BATCH_MENU = b"Add rule: type m, then Enter."
     BATCH_LIMIT = "Draft limit reached (64 rules or 16 KiB of input)."
+    UNDO_SUMMARY = "Review first [a/p/v/m/u/e/N]:"
+    UNDO_MENU = b"Undo last draft: type u, Enter."
 
     def batch_review(self, t, changes, entries=None, large=False):
         t.until(f"Preview: {changes} file change(s). Nothing written.")
-        t.until(self.PAGING_SUMMARY if large else "[y/N]")
+        summary = self.UNDO_SUMMARY if entries is not None and entries > 1 else self.PAGING_SUMMARY
+        t.until(summary if large else "[y/N]")
         self.assertIn(self.BATCH_MENU, t.output)
+        self.assertEqual(self.UNDO_MENU in t.output, entries is not None and entries > 1)
         if entries is not None and entries > 1:
             self.assertIn(f"Draft entries: {entries}. Repeated/saved rules are not added twice.".encode(), t.output)
         if large:
@@ -1370,7 +1374,7 @@ class Wizard(unittest.TestCase):
             self.add_batch_rule(t, rules[1], 22, entries=2, large=True)
             t.output = b""
             t.send("y\n")
-            t.until(self.PAGING_SUMMARY)
+            t.until(self.UNDO_SUMMARY)
             self.assertIn(b"Show all diffs with a first.", t.output)
             self.assertEqual(snapshot(self.root), before)
             t.output = b""
@@ -1403,7 +1407,7 @@ class Wizard(unittest.TestCase):
             self.assertEqual([r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()], wanted)
             t.output = b""
             t.send("\n")
-            t.until(self.PAGING_SUMMARY)
+            t.until(self.UNDO_SUMMARY)
             self.assertNotIn(b"[y/N]", t.output)
             t.output = b""
             t.send("p\n")
@@ -1516,6 +1520,284 @@ class Wizard(unittest.TestCase):
                     self.assertNotIn(b"Preview:", t.output)
                     self.assertNotIn(b"Owner private note.", t.output)
                 self.assertEqual(snapshot(self.root), changed)
+
+    def undo_batch_rule(self, t, changes, entries, large=False, alias="u"):
+        t.output = b""
+        t.send(alias + "\n")
+        self.batch_review(t, changes, entries, large)
+        self.assertIn(b"Last draft entry discarded. Nothing written.", t.output)
+
+    def test_undo_batch_compact_retype_literal_duplicate_and_minimum(self):
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "u")  # Rule entry is always literal text.
+            self.batch_review(t, 5)
+            self.add_batch_rule(t, "undo", 5, entries=2)
+            prior = self.diff_blocks(t.output)
+            self.add_batch_rule(t, "Wrong last rule.", 5, entries=3)
+            self.undo_batch_rule(t, 5, 2, alias="UnDo")
+            self.assertEqual(self.diff_blocks(t.output), prior)
+            self.assertEqual(snapshot(self.root), before)
+            # A duplicate is still an accepted raw input. Undo removes it,
+            # not the original rule; rejected/blank additions are not entries.
+            self.add_batch_rule(t, "- u", 5, entries=3)
+            self.add_batch_rule(t, "", 5, entries=3, message="Draft unchanged.")
+            self.add_batch_rule(t, "@import", 5, entries=3, message="Previous draft retained.")
+            self.undo_batch_rule(t, 5, 2)
+            self.assertEqual(self.diff_blocks(t.output), prior)
+            self.undo_batch_rule(t, 5, 1)
+            self.assertEqual(t.output.splitlines().count(b"+- u"), 3)
+            self.assertNotIn(b"+- undo", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            self.add_batch_rule(t, "undo", 5, entries=2)
+            self.assertEqual(self.diff_blocks(t.output), prior)
+            self.add_batch_rule(t, "Corrected last rule.", 5, entries=3)
+            self.assertNotIn(b"+- Wrong last rule.", t.output)
+            self.confirm_batch(t, 5, before)
+        self.assert_batch_rule_lines(["u", "undo", "Corrected last rule."])
+        after = snapshot(self.root)
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, "Fresh single entry.")
+            self.batch_review(t, 3)
+            t.send("u\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), after)
+
+    def test_undo_batch_frees_entry_and_utf8_byte_limits(self):
+        for count, rule in ((64, "A repeated rule."), (32, "한" * 170 + "XY")):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                if count == 32:
+                    self.assertEqual(len(rule.encode()), 512)
+                before = snapshot(self.root)
+                with Terminal(self.root, size=(24, 80)) as t:
+                    self.start(t, rule)
+                    self.batch_review(t, 5)
+                    for i in range(2, count + 1):
+                        self.add_batch_rule(t, rule, 5, entries=i)
+                    self.add_batch_rule(t, "Rejected at limit.", 5, entries=count, message=self.BATCH_LIMIT)
+                    self.undo_batch_rule(t, 5, count - 1)
+                    self.assertEqual(snapshot(self.root), before)
+                    self.add_batch_rule(t, "Accepted after undo.", 5, entries=count)
+                    self.assertNotIn(self.BATCH_LIMIT.encode(), t.output)
+                    self.assertNotIn(b"+- Rejected at limit.", t.output)
+                    self.confirm_batch(t, 5, before)
+                self.assert_batch_rule_lines([rule, "Accepted after undo."])
+
+    def test_undo_batch_large_review_does_not_reuse_full_or_paged_disclosure(self):
+        original = self.large_plan_fixture(9)
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "First rule.")
+            self.batch_review(t, 22, large=True)
+            self.add_batch_rule(t, "둘째 규칙.", 22, entries=2, large=True)
+            t.output = b""
+            t.send("a\n")
+            reference = self.diff_blocks(self.full_patch_payload(t, 22))
+            self.add_batch_rule(t, "Remove last.", 22, entries=3, large=True)
+            t.output = b""
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            t.output = b""
+            t.send("undo\n")
+            t.until("File number (Enter: back):")
+            self.assertIn(b"Choose a listed file number.", t.output)
+            self.assertNotIn(b"Last draft entry discarded.", t.output)
+            t.output = b""
+            t.send("\n")
+            t.until(self.UNDO_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            page = self.read_page(t)
+            self.assert_page_prompt_only(t, "u", before, "Use Enter, b, a, e or q.")
+            payload = self.collect_remaining_pages(t, [page], before)
+            self.assertEqual(payload.splitlines().count(b"+- Remove last."), 3)
+            self.finish_paging(t, 22, before)
+            self.assertIn(self.UNDO_MENU, t.output)
+
+            # A completed page review does not authorize a new plan after u.
+            self.undo_batch_rule(t, 22, 2, large=True)
+            t.output = b""
+            t.send("yes\n")
+            t.until(self.UNDO_SUMMARY)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("p\n")
+            page = self.read_page(t)
+            payload = self.collect_remaining_pages(t, [page], before)
+            self.assertEqual(self.diff_blocks(payload), reference)
+            self.finish_paging(t, 22, before)
+            self.undo_batch_rule(t, 22, 1, large=True)
+            t.output = b""
+            t.send("y\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertNotIn(self.UNDO_MENU, t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("a\n")
+            payload = self.full_patch_payload(t, 22)
+            self.assertEqual(payload.splitlines().count(b"+- First rule."), 3)
+            self.assertNotIn("+- 둘째 규칙.".encode(), payload)
+            self.assertNotIn(b"+- Remove last.", payload)
+            self.confirm_batch(t, 22, before)
+        self.assertEqual((self.root / self.BATCH_RULES).read_text(), original + "- First rule.\n")
+
+    def test_undo_batch_paging_limit_fallback_preserves_conditional_menu(self):
+        self.large_plan_fixture(64)
+        for index in range(64):
+            self.put(f".skillstencil/skills/review-{index:02}.md", "x\n" * 1000)
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "Keep first.")
+            self.batch_review(t, 132, large=True)
+            self.add_batch_rule(t, "Remove last.", 132, entries=2, large=True)
+            for count, prompt in ((2, "Review first [a/v/m/u/e/N]:"),
+                                  (1, "Review first [a/v/m/e/N]:")):
+                t.output = b""
+                t.send("p\n")
+                t.until(prompt, timeout=15)
+                self.assertIn(b"Paged preview unavailable within its memory and page limits.", t.output)
+                self.assertEqual(self.UNDO_MENU in t.output, count > 1)
+                self.assertNotIn(b"Paged diffs:", t.output)
+                self.assertEqual(self.diff_blocks(t.output), [])
+                t.output = b""
+                t.send("y\n")
+                t.until(prompt)
+                self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+                if count == 2:
+                    self.undo_batch_rule(t, 132, 1, large=True)
+            t.output = b""
+            t.send("a\n")
+            full = self.full_patch_payload(t, 132)
+            self.assertEqual(len(self.diff_blocks(full)), 132)
+            self.assertNotIn(b"+- Remove last.", full)
+            self.assertEqual(full.splitlines().count(b"+- Keep first."), 3)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_undo_batch_checks_current_owner_files_and_noop(self):
+        for mode in ("invalid_destination", "invalid_source", "valid", "stale", "now_noop"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                initial = "# Team\n- Existing rule.\n"
+                self.put(self.BATCH_RULES, initial)
+                self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root, size=(24, 80)) as t:
+                    self.start(t, "First valid.")
+                    self.batch_review(t, 3)
+                    self.add_batch_rule(t, "Remove last.", 3, entries=2)
+                    self.assertEqual(snapshot(self.root), before)
+                    if mode.startswith("invalid_"):
+                        if mode == "invalid_destination":
+                            path = self.root / "AGENTS.md"
+                            path.write_bytes(b"<script>\nOwner private contents\n" + path.read_bytes())
+                            error = "close the handwritten HTML block"
+                        else:
+                            self.put(self.BATCH_RULES, "# Team\n```md\nOwner private contents\n")
+                            error = "close the Markdown code fence before adding a rule."
+                        owner = snapshot(self.root)
+                        t.output = b""
+                        t.send("u\n")
+                        t.until(error)
+                        t.exit(2)
+                        self.assertNotIn(b"Owner private contents", t.output)
+                        self.assertNotIn(b"Preview:", t.output)
+                        self.assertNotIn(b"[y/N]", t.output)
+                        self.assertEqual(snapshot(self.root), owner)
+                    elif mode == "now_noop":
+                        self.put(self.BATCH_RULES, initial + "- First valid.\n")
+                        self.command("sync", "--apply")
+                        owner = snapshot(self.root)
+                        t.output = b""
+                        t.send("u\n")
+                        t.until("Already up to date. Nothing written.")
+                        t.exit()
+                        self.assertNotIn(b"[y/N]", t.output)
+                        self.assertEqual(snapshot(self.root), owner)
+                    else:
+                        self.put(self.BATCH_RULES, initial + "- Owner new rule.\n")
+                        owner = snapshot(self.root)
+                        self.undo_batch_rule(t, 3, 1)
+                        self.assertIn(b"+- Owner new rule.", t.output)
+                        self.assertNotIn(b"+- Remove last.", t.output)
+                        self.assertEqual(snapshot(self.root), owner)
+                        if mode == "stale":
+                            path = self.root / "CLAUDE.md"
+                            path.write_bytes(b"# Owner updated after review\n" + path.read_bytes())
+                            owner = snapshot(self.root)
+                            t.output = b""
+                            t.send("yes\n")
+                            t.until("project changed since preview")
+                            t.exit(2)
+                            self.assertEqual(snapshot(self.root), owner)
+                        else:
+                            self.confirm_batch(t, 3, owner)
+                            self.assert_batch_rule_lines(["Owner new rule.", "First valid."])
+
+    def test_undo_after_output_cap_rejection_removes_last_accepted_entry(self):
+        original = "# Team\n- Existing.\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp).resolve()
+            self.put(self.BATCH_RULES, original + "- First.\n- Second.\n")
+            self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+            self.command("sync", "--apply")
+            overhead = (self.root / "AGENTS.md").stat().st_size
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp).resolve()
+            self.put(self.BATCH_RULES, original)
+            self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+            header = "# Owner\n"
+            prefix = header + "x" * (256 * 1024 - 1 - overhead - len(header) - 1) + "\n"
+            self.put("AGENTS.md", prefix)
+            self.command("sync", "--apply")
+            before = snapshot(self.root)
+            with Terminal(self.root, size=(12, 32)) as t:
+                self.start(t, "First.")
+                self.batch_review(t, 3)
+                self.add_batch_rule(t, "Second.", 3, entries=2)
+                reference = self.diff_blocks(t.output)
+                self.add_batch_rule(t, "Rejected third.", 3, entries=2, message="Previous draft retained.")
+                self.assertIn(b"output exceeds 256 KiB", t.output)
+                self.assertEqual(self.diff_blocks(t.output), reference)
+                self.undo_batch_rule(t, 3, 1)
+                self.assertIn(b"+- First.", t.output)
+                self.assertNotIn(b"+- Second.", t.output)
+                self.assertNotIn(b"+- Rejected third.", t.output)
+                self.confirm_batch(t, 3, before)
+            self.assertEqual((self.root / self.BATCH_RULES).read_text(), original + "- First.\n")
+            self.assertTrue((self.root / "AGENTS.md").read_text().startswith(prefix))
+
+    def test_undo_batch_large_to_small_reveals_exact_compact_diff_again(self):
+        original = "\ufeff# Team\r\n- Existing."
+        self.put(self.BATCH_RULES, original)
+        self.put(self.BATCH_CATALOG, "# Empty catalog.\r\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        rules = [f"{i:02} " + "x" * 509 for i in range(1, 12)]
+        self.assertTrue(all(len(rule.encode()) == 512 for rule in rules))
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, rules[0])
+            self.batch_review(t, 3)
+            for i, rule in enumerate(rules[1:10], 2):
+                self.add_batch_rule(t, rule, 3, entries=i)
+            prior = self.diff_blocks(t.output)
+            self.add_batch_rule(t, rules[10], 3, entries=11, large=True)
+            self.undo_batch_rule(t, 3, 10)
+            self.assertEqual(self.diff_blocks(t.output), prior)
+            self.assertNotIn(("+- " + rules[10]).encode(), t.output)
+            self.assertNotIn(b"Review first", t.output)
+            self.confirm_batch(t, 3, before)
+        expected = original + "\r\n" + "".join("- " + rule + "\r\n" for rule in rules[:10])
+        self.assertEqual((self.root / self.BATCH_RULES).read_bytes(), expected.encode())
 
     def test_empty_first_rule_cancels(self):
         with Terminal(self.root) as t:
