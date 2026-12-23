@@ -79,8 +79,9 @@ fn has_managed_profile(root: &Path) -> Result<bool, String> {
 }
 
 // An incomplete checkout or stale inventory may retain unrecorded rendered
-// skills. Inspect fixed adapter directories, direct eligible IDs and a
-// fixed-size suffix only; never recurse or load whole skill bodies.
+// skills. Inspect fixed adapter directories, direct ASCII case variants of
+// eligible IDs and a fixed-size suffix only; never recurse or load whole skill
+// bodies. Fold case only for discovery, not catalog validation or adoption.
 // As with the other I/O, these filesystem checks assume a trusted, idle tree.
 fn find_managed_skill(
     root: &Path,
@@ -107,14 +108,19 @@ fn find_managed_skill(
             }
             let item = item.map_err(|e| e.to_string())?;
             let name = item.file_name();
-            let Some(id) = name.to_str().filter(|id| id_ok(id) && matches_id(id)) else {
+            let Some(actual) = name.to_str().filter(|name| name.is_ascii()) else {
                 continue;
             };
+            let id = actual.to_ascii_lowercase();
+            if !id_ok(&id) || !matches_id(&id) {
+                continue;
+            }
             if !plain_dir(&item.path())? {
                 continue;
             }
             if managed_skill_trailer(&item.path().join("SKILL.md"))? {
-                return Ok(Some(format!("{}/{id}/SKILL.md", adapter.skills)));
+                // Diagnostics must name the real entry, not its folded ID.
+                return Ok(Some(format!("{}/{actual}/SKILL.md", adapter.skills)));
             }
         }
     }
@@ -132,10 +138,14 @@ fn plain_dir(path: &Path) -> Result<bool, String> {
 fn managed_skill_trailer(path: &Path) -> Result<bool, String> {
     use std::io::{Read, Seek, SeekFrom};
     const PREFIX: &[u8] = b"<!-- skillstencil:skill:v1 ";
-    // A complete trailer also indicates a managed copy when an editor removed
-    // its final newline. Keep one preceding byte to verify the line boundary.
+    // A complete trailer can survive an editor removing its final newline or
+    // adding blank lines. Recognize zero through eight final LF/CRLF sequences
+    // (up to seven extra blank lines), not arbitrary trailing text/whitespace.
+    // Keep one preceding byte to verify the marker's line boundary, even at
+    // the maximum suffix size. Never read more than this fixed-size tail.
     const MIN: usize = PREFIX.len() + 16 + b" -->".len();
-    const MAX: usize = 1 + MIN + b"\r\n".len();
+    const TRAILING_EOL_LIMIT: usize = 8;
+    const MAX: usize = 1 + MIN + TRAILING_EOL_LIMIT * b"\r\n".len();
     let md = match fs::symlink_metadata(path) {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -163,12 +173,17 @@ fn managed_skill_trailer(path: &Path) -> Result<bool, String> {
     file.seek(SeekFrom::End(-(amount as i64)))
         .and_then(|_| file.read_exact(&mut tail[..amount]))
         .map_err(|e| format!("{path:?}: {e}"))?;
-    let tail = &tail[..amount];
-    let Some(end) = tail
-        .strip_suffix(b" -->\r\n")
-        .or_else(|| tail.strip_suffix(b" -->\n"))
-        .or_else(|| tail.strip_suffix(b" -->"))
-    else {
+    let mut tail = &tail[..amount];
+    for _ in 0..TRAILING_EOL_LIMIT {
+        let Some(without_eol) = tail
+            .strip_suffix(b"\r\n")
+            .or_else(|| tail.strip_suffix(b"\n"))
+        else {
+            break;
+        };
+        tail = without_eol;
+    }
+    let Some(end) = tail.strip_suffix(b" -->") else {
         return Ok(false);
     };
     let line = end.rsplit(|c| *c == b'\n').next().unwrap_or_default();

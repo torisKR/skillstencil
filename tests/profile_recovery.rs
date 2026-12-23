@@ -206,7 +206,7 @@ fn filling_a_never_synced_starter_preserves_the_existing_source() {
 }
 
 #[test]
-fn only_a_custom_emitted_skill_requires_source_recovery_with_or_without_final_newline() {
+fn only_a_custom_emitted_skill_requires_recovery_with_bounded_final_line_endings() {
     let seed = Repo::new();
     fs::create_dir_all(seed.0.join(".skillstencil/skills")).unwrap();
     fs::write(seed.0.join(RULES), "Keep our own checklist.\n").unwrap();
@@ -218,7 +218,17 @@ fn only_a_custom_emitted_skill_requires_source_recovery_with_or_without_final_ne
     .unwrap();
     seed.run(&["sync", "--apply"], 0);
     for adapter in [".agents", ".claude"] {
-        for ending in ["lf", "crlf", "lf-no-final-newline", "crlf-no-final-newline"] {
+        for ending in [
+            "lf",
+            "crlf",
+            "lf-no-final-newline",
+            "crlf-no-final-newline",
+            "lf-extra-blank",
+            "crlf-extra-blank",
+            "mixed-extra-blank",
+            "lf-max-endings",
+            "crlf-max-endings",
+        ] {
             let r = Repo::new();
             let key = format!("{adapter}/skills/mobile-qa/SKILL.md");
             let body = fs::read_to_string(seed.0.join(&key)).unwrap();
@@ -231,6 +241,15 @@ fn only_a_custom_emitted_skill_requires_source_recovery_with_or_without_final_ne
                     "lf-no-final-newline" => body.strip_suffix('\n').unwrap().to_owned(),
                     "crlf-no-final-newline" => {
                         body.strip_suffix('\n').unwrap().replace('\n', "\r\n")
+                    }
+                    "lf-extra-blank" => format!("{body}\n"),
+                    "crlf-extra-blank" => format!("{}\r\n", body.replace('\n', "\r\n")),
+                    "mixed-extra-blank" => format!("{}\n", body.replace('\n', "\r\n")),
+                    // The trailer scanner accepts at most eight complete
+                    // line endings after the marker (seven extra blanks).
+                    "lf-max-endings" => format!("{body}{}", "\n".repeat(7)),
+                    "crlf-max-endings" => {
+                        format!("{}{}", body.replace('\n', "\r\n"), "\r\n".repeat(7))
                     }
                     _ => body,
                 },
@@ -259,7 +278,30 @@ fn unrelated_non_utf8_and_marker_examples_do_not_prevent_fresh_setup() {
     fs::create_dir_all(&dir).unwrap();
     let skill = dir.join("SKILL.md");
     let data = b"\xff Handwritten example <!-- skillstencil:skill:v1 1234567890abcdef -->\r\n";
-    for example in [data.as_slice(), &data[..data.len() - 2]] {
+    let marker = b"<!-- skillstencil:skill:v1 1234567890abcdef -->";
+    let mut examples = vec![
+        data.to_vec(),
+        data[..data.len() - 2].to_vec(),
+        [data.as_slice(), b"\r\n"].concat(),
+        [marker.as_slice(), b"\n\nUnrelated final line.\n"].concat(),
+        [marker.as_slice(), b" \n"].concat(),
+        [marker.as_slice(), b"\r"].concat(),
+        b"Manually maintained skill, no managed trailer.\n\n".to_vec(),
+    ];
+    // At the largest supported suffix, the byte before the marker must
+    // still be inspected: an inline example is not a managed trailer.
+    let mut inline = vec![b'x'; 128];
+    inline.extend_from_slice(marker);
+    inline.extend(b"\r\n".repeat(8));
+    examples.push(inline);
+    // Beyond the explicit eight-ending bound, do not read a larger tail
+    // or search arbitrarily through a manually maintained skill.
+    for eol in [b"\n".as_slice(), b"\r\n".as_slice()] {
+        let mut over_limit = marker.to_vec();
+        over_limit.extend(eol.repeat(9));
+        examples.push(over_limit);
+    }
+    for example in examples {
         fs::write(&skill, example).unwrap();
         let before = snapshot(&r.0);
         r.run(&["init"], 0);
@@ -473,6 +515,50 @@ fn stale_valid_inventory_cannot_hide_unlisted_managed_skills() {
             r.run(&["doctor"], 0);
             r.run(&["sync", "--apply"], 0);
             assert_eq!(snapshot(&r.0), recovered);
+        }
+    }
+}
+
+#[test]
+fn extra_final_blank_line_cannot_hide_unlisted_managed_skills() {
+    const INDEX: &str = ".skillstencil/generated.tsv";
+    const EMPTY_INDEX: &[u8] =
+        b"# SkillStencil inventory v1; managed, one emitted name per line.\n";
+    for adapter in [".agents", ".claude"] {
+        for eol in ["\n", "\r\n"] {
+            for index in ["missing", "stale", "old"] {
+                let r = Repo::managed();
+                let relative = format!("{adapter}/skills/review-patch/SKILL.md");
+                let target = r.0.join(&relative);
+                let mut body = fs::read_to_string(&target).unwrap().replace('\n', eol);
+                body.push_str(eol);
+                fs::write(&target, &body).unwrap();
+                let other = if adapter == ".agents" {
+                    ".claude"
+                } else {
+                    ".agents"
+                };
+                fs::remove_file(r.0.join(format!("{other}/skills/review-patch/SKILL.md"))).unwrap();
+                fs::write(r.0.join(CATALOG), "# No skills enabled.\n").unwrap();
+                fs::write(r.0.join(RULES), "Use our restored catalog.\n").unwrap();
+                match index {
+                    "missing" => fs::remove_file(r.0.join(INDEX)).unwrap(),
+                    "stale" => fs::write(r.0.join(INDEX), EMPTY_INDEX).unwrap(),
+                    _ => (), // The older direct inventory protection also remains.
+                }
+                let before = snapshot(&r.0);
+                for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                    let msg = r.run(args, 2);
+                    assert!(msg.contains("skill removed from allowlist"), "{msg}");
+                    assert!(msg.contains(&relative), "{msg}");
+                    assert_eq!(snapshot(&r.0), before);
+                }
+                // Only the owner moves/removes an obsolete generated copy.
+                fs::remove_file(target).unwrap();
+                r.run(&["sync", "--apply"], 0);
+                r.run(&["doctor"], 0);
+                assert_eq!(fs::read(r.0.join(INDEX)).unwrap(), EMPTY_INDEX);
+            }
         }
     }
 }
