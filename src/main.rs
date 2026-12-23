@@ -118,10 +118,27 @@ fn diff_hunk(out: &mut impl Write, line: usize, old: &[&str], new: &[&str]) -> i
 }
 
 fn project(dir: &Path) -> Result<PathBuf, String> {
-    let md = fs::symlink_metadata(dir).map_err(|e| format!("project directory: {e}"))?;
-    if !md.is_dir() || md.file_type().is_symlink() {
-        return Err("choose a real project directory, not a symlink".into());
+    // Trailing separators and "." can cause symlink_metadata to follow a
+    // final directory symlink. Check the terminal component without them.
+    // Components::as_path keeps the original spelling of the other
+    // components (including ".."), unlike rebuilding a verbatim Windows path.
+    let mut components = dir.components();
+    let checked = loop {
+        let path = components.as_path();
+        // Verbatim Windows paths can retain trailing CurDir components.
+        if matches!(components.next_back(), Some(std::path::Component::CurDir))
+            && !components.as_path().as_os_str().is_empty()
+        {
+            continue;
+        }
+        break path;
+    };
+    let md = fs::symlink_metadata(checked).map_err(|e| format!("project directory: {e}"))?;
+    if !md.is_dir() || fs_guard::linked(&md) {
+        return Err("choose a real project directory, not a symlink or reparse point".into());
     }
+    // Resolve the original path, so valid path traversal and existing path
+    // validation semantics do not change.
     let root = fs::canonicalize(dir).map_err(|e| e.to_string())?;
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
