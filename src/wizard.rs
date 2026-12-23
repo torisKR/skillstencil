@@ -207,10 +207,177 @@ fn large_preview(changes: &[&Target]) -> Result<bool, String> {
     Ok(false)
 }
 
+const PAGE_LINES: usize = 12;
+const PAGE_BYTES: usize = 2048;
+const PAGE_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+const PAGE_COUNT: usize = 8192;
+
+// Paging is optional. Capture the same frozen per-file diff as the full
+// preview once; never buffer an arbitrarily large plan just to paginate it.
+#[derive(Default)]
+struct PageCapture {
+    bytes: Vec<u8>,
+    unavailable: bool,
+}
+
+impl Write for PageCapture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let length = self.bytes.len().saturating_add(bytes.len());
+        if length > PAGE_CAPTURE_BYTES {
+            self.unavailable = true;
+            return Err(io::Error::other("paged preview byte limit"));
+        }
+        if length > self.bytes.capacity() {
+            let capacity = length
+                .max(self.bytes.capacity().saturating_mul(2))
+                .max(PAGE_BYTES)
+                .min(PAGE_CAPTURE_BYTES);
+            if self
+                .bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .is_err()
+            {
+                self.unavailable = true;
+                return Err(io::Error::other("paged preview allocation unavailable"));
+            }
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Logical rows and bytes, not terminal display columns. Bound a very long
+// line too, but never split a UTF-8 character. Store only page end offsets;
+// back/next can reuse the same exact bytes without regenerating any diff.
+fn page_ends(text: &str) -> Option<Vec<usize>> {
+    let mut ends = Vec::new();
+    ends.try_reserve_exact(PAGE_COUNT).ok()?;
+    let mut start = 0;
+    while start < text.len() {
+        if ends.len() == PAGE_COUNT {
+            return None;
+        }
+        let mut end = (start + PAGE_BYTES).min(text.len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some((offset, _)) = text.as_bytes()[start..end]
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .nth(PAGE_LINES - 1)
+        {
+            end = start + offset + 1;
+        }
+        ends.push(end);
+        start = end;
+    }
+    Some(ends)
+}
+
+fn capture_pages(changes: &[&Target]) -> Result<Option<(String, Vec<usize>)>, String> {
+    let mut capture = PageCapture::default();
+    for t in changes {
+        if let Err(error) = show_change(&mut capture, t) {
+            if capture.unavailable {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    }
+    let text = String::from_utf8(capture.bytes).map_err(|e| e.to_string())?;
+    Ok(page_ends(&text).map(|ends| (text, ends)))
+}
+
 enum SummaryChoice {
     Reveal,
+    ReviewedPages,
     Edit,
     Cancel,
+}
+
+// None means the optional pager could not buffer/index this preview. The
+// ordinary full preview remains available; no partial page counts as review.
+fn paged_preview(
+    changes: &[&Target],
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<Option<SummaryChoice>, String> {
+    let Some((text, ends)) = capture_pages(changes)? else {
+        return Ok(None);
+    };
+    let mut page = 0;
+    loop {
+        let start = if page == 0 { 0 } else { ends[page - 1] };
+        let end = ends[page];
+        let payload = &text[start..end];
+        let continued_from = if start > 0 && text.as_bytes()[start - 1] != b'\n' {
+            ", continued from previous page"
+        } else {
+            ""
+        };
+        let continues_to = if end < text.len() && !payload.ends_with('\n') {
+            ", continues on next page"
+        } else {
+            ""
+        };
+        show(
+            out,
+            format_args!(
+                "\nPage {}/{} ({} bytes{continued_from}{continues_to}):\n",
+                page + 1,
+                ends.len(),
+                payload.len(),
+            ),
+        )?;
+        out.write_all(payload.as_bytes())
+            .map_err(|e| e.to_string())?;
+        if !payload.ends_with('\n') {
+            // Visual separator only, not part of the diff page payload.
+            out.write_all(b"\n").map_err(|e| e.to_string())?;
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        let last = page + 1 == ends.len();
+        let next = if last { "finish" } else { "next" };
+        loop {
+            show(
+                out,
+                format_args!(
+                    "\nPage review [Enter: {next}, b: back, a: all, e: edit, q: cancel]: "
+                ),
+            )?;
+            let Some(choice) = answer(input)? else {
+                return Ok(Some(SummaryChoice::Cancel));
+            };
+            match choice.to_ascii_lowercase().as_str() {
+                "" => {
+                    if last {
+                        // Enter is only a review action, not write consent.
+                        return Ok(Some(SummaryChoice::ReviewedPages));
+                    }
+                    page += 1;
+                    break;
+                }
+                "b" | "back" if page > 0 => {
+                    page -= 1;
+                    break;
+                }
+                "b" | "back" => show(out, format_args!("Already at the first page.\n"))?,
+                "a" | "all" | "show all" => return Ok(Some(SummaryChoice::Reveal)),
+                "e" | "edit" => return Ok(Some(SummaryChoice::Edit)),
+                "q" | "quit" | "n" | "no" | "cancel" => return Ok(Some(SummaryChoice::Cancel)),
+                "y" | "yes" => show(
+                    out,
+                    format_args!("Finish paging with Enter, or show all diffs with a first.\n"),
+                )?,
+                _ => show(out, format_args!("Use Enter, b, a, e or q.\n"))?,
+            }
+        }
+    }
 }
 
 // There is deliberately no write action here. A large summary is not the
@@ -220,23 +387,44 @@ fn summary_choice(
     input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<SummaryChoice, String> {
+    let mut paging_available = true;
     loop {
+        let (paging, options) = if paging_available {
+            ("Paged diffs: type p, then Enter.\n", "a/p/v/e/N")
+        } else {
+            ("", "a/v/e/N")
+        };
         show(
             out,
             format_args!(
-                "\nAll diffs: type a, then Enter.\nView files: type v, then Enter.\nNew draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [a/v/e/N]: "
+                "\nAll diffs: type a, then Enter.\n{paging}View files: type v, then Enter.\nNew draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [{options}]: "
             ),
         )?;
         let choice = answer(input)?.unwrap_or_default().to_ascii_lowercase();
         match choice.as_str() {
             "a" | "all" | "show all" => return Ok(SummaryChoice::Reveal),
+            "p" | "page" | "pages" if paging_available => {
+                if let Some(choice) = paged_preview(changes, input, out)? {
+                    return Ok(choice);
+                }
+                paging_available = false;
+                show(
+                    out,
+                    format_args!("Paged preview unavailable within its memory and page limits. Use a for all diffs, or v to inspect files.\n"),
+                )?;
+            }
             "e" | "edit" => return Ok(SummaryChoice::Edit),
             "v" | "view" => {
                 if !view_files(changes, input, out)? {
                     return Ok(SummaryChoice::Cancel);
                 }
             }
-            "y" | "yes" => show(out, format_args!("Show all diffs with a first.\n"))?,
+            "y" | "yes" => {
+                show(out, format_args!("Show all diffs with a first.\n"))?;
+                if paging_available {
+                    show(out, format_args!("Or review every page with p.\n"))?;
+                }
+            }
             _ => return Ok(SummaryChoice::Cancel),
         }
     }
@@ -372,7 +560,7 @@ fn review_rule(
             changes.len()
         ),
     )?;
-    if large_preview(&changes)? {
+    let reveal_all = if large_preview(&changes)? {
         let creates = changes.iter().filter(|t| t.old.is_none()).count();
         let updates = changes.len() - creates;
         show(
@@ -386,17 +574,25 @@ fn review_rule(
                 show(&mut out, format_args!("Cancelled. Nothing written.\n"))?;
                 return Ok(Review::Finished);
             }
-            SummaryChoice::Reveal => show(
-                &mut out,
-                format_args!(
-                    "\nFull preview: {} file change(s). Nothing written.\n",
-                    changes.len()
-                ),
-            )?,
+            SummaryChoice::ReviewedPages => false,
+            SummaryChoice::Reveal => {
+                show(
+                    &mut out,
+                    format_args!(
+                        "\nFull preview: {} file change(s). Nothing written.\n",
+                        changes.len()
+                    ),
+                )?;
+                true
+            }
         }
-    }
-    for t in &changes {
-        show_change(&mut out, t)?;
+    } else {
+        true
+    };
+    if reveal_all {
+        for t in &changes {
+            show_change(&mut out, t)?;
+        }
     }
     review_notes(root, &plan, &changes, &mut out)?;
     let choice = write_choice(&changes, &mut input, &mut out)?.unwrap_or_default();
@@ -431,8 +627,12 @@ fn review_rule(
 
 #[cfg(test)]
 mod tests {
-    use super::{answer, has_rule, large_preview, rule_body, show_change, LARGE_DIFF_BYTES};
+    use super::{
+        answer, capture_pages, has_rule, large_preview, page_ends, rule_body, show_change,
+        PageCapture, LARGE_DIFF_BYTES, PAGE_BYTES, PAGE_CAPTURE_BYTES, PAGE_COUNT, PAGE_LINES,
+    };
     use crate::Target;
+    use std::io::Write;
 
     #[test]
     fn large_preview_limits_are_inclusive_and_measure_actual_diff_bytes() {
@@ -460,6 +660,69 @@ mod tests {
         target.old = Some(format!("{prefix}old rule\n"));
         target.new = format!("{prefix}new rule\n");
         assert!(!large_preview(&[&target]).unwrap());
+    }
+
+    #[test]
+    fn paged_diff_bytes_reconstruct_the_original_preview() {
+        let one = Target {
+            path: "AGENTS.md".into(),
+            old: Some("unchanged\r\nOld.\r\nNo final newline".into()),
+            new: format!(
+                "unchanged\r\n{}한글🙂e\u{0301}\r\n{}last",
+                "x".repeat(PAGE_BYTES - 1),
+                "next\n".repeat(PAGE_LINES * 2)
+            ),
+        };
+        let two = Target {
+            path: ".claude/skills/example/SKILL.md".into(),
+            old: None,
+            new: "code\n".repeat(PAGE_LINES * 3),
+        };
+        let targets = [&one, &two];
+        let mut full = Vec::new();
+        for target in targets {
+            show_change(&mut full, target).unwrap();
+        }
+        let (text, ends) = capture_pages(&targets).unwrap().unwrap();
+        assert_eq!(text.as_bytes(), full);
+        let mut start = 0;
+        let mut assembled = String::new();
+        for end in ends {
+            let payload = &text[start..end];
+            assert!(!payload.is_empty());
+            assert!(payload.len() <= PAGE_BYTES);
+            assert!(payload.split_inclusive('\n').count() <= PAGE_LINES);
+            assembled.push_str(payload);
+            start = end;
+        }
+        assert_eq!(start, full.len());
+        assert_eq!(assembled, text);
+    }
+
+    #[test]
+    fn page_limits_hold_for_long_utf8_lines_and_many_short_rows() {
+        let line = format!("{}한🙂", "x".repeat(PAGE_BYTES - 1));
+        let ends = page_ends(&line).unwrap();
+        assert_eq!(ends, [PAGE_BYTES - 1, line.len()]);
+        let rows = "\n".repeat(PAGE_LINES * PAGE_COUNT);
+        let ends = page_ends(&rows).unwrap();
+        assert_eq!(ends.len(), PAGE_COUNT);
+        assert_eq!(ends.last(), Some(&rows.len()));
+        assert!(page_ends(&(rows + "\n")).is_none());
+    }
+
+    #[test]
+    fn paging_capture_cap_does_not_accept_partial_bytes() {
+        let mut capture = PageCapture::default();
+        let chunk = [b'x'; PAGE_BYTES];
+        for _ in 0..PAGE_CAPTURE_BYTES / PAGE_BYTES {
+            capture.write_all(&chunk).unwrap();
+        }
+        assert_eq!(capture.bytes.len(), PAGE_CAPTURE_BYTES);
+        assert!(!capture.unavailable);
+        assert!(capture.write_all(b"x").is_err());
+        assert!(capture.unavailable);
+        assert_eq!(capture.bytes.len(), PAGE_CAPTURE_BYTES);
     }
 
     #[test]

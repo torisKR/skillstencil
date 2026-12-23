@@ -4,6 +4,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import shutil
 import signal
@@ -340,7 +341,7 @@ class Wizard(unittest.TestCase):
         before = snapshot(self.root)
         with Terminal(self.root, size=(12, 32)) as t:
             self.start(t, "List the test results.")
-            t.until("Review first [a/v/e/N]:")
+            t.until("Review first [a/p/v/e/N]:")
             self.assertIn(b"Preview: 132 file change(s).", t.output)
             self.assertNotIn(b"[y/N]", t.output)
             self.assertEqual(snapshot(self.root), before)
@@ -527,16 +528,16 @@ class Wizard(unittest.TestCase):
         self.assertEqual(len(expected), 22)
         self.assertEqual(len({b[0] for b in expected}), 22)
         self.assertEqual(snapshot(self.root), before)
-        summary = "Review first [a/v/e/N]:"
+        summary = "Review first [a/p/v/e/N]:"
         with Terminal(self.root, size=(12, 32)) as t:
             self.start(t, rule)
             t.until(summary)
             self.assertIn(b"Large preview: summary only.", t.output)
             self.assertIn(b"Preview: 22 file change(s). Nothing written.", t.output)
             self.assertIn(b"Create: 21  Update: 1", t.output)
-            menu = [row.rstrip() for row in t.output.splitlines()[-5:]]
+            menu = [row.rstrip() for row in t.output.splitlines()[-6:]]
             self.assertTrue(all(len(row) <= 32 for row in menu), menu)
-            self.assertEqual(menu[-1], b"Review first [a/v/e/N]:")
+            self.assertEqual(menu[-1], b"Review first [a/p/v/e/N]:")
             self.assertEqual(self.diff_blocks(t.output), [])
             self.assertNotIn(b"[y/N]", t.output)
             for early in ("y", "YeS"):
@@ -604,7 +605,7 @@ class Wizard(unittest.TestCase):
     def test_large_plan_edit_resets_reveal_and_stale_plan_never_writes(self):
         self.large_plan_fixture(8)
         before = snapshot(self.root)
-        summary = "Review first [a/v/e/N]:"
+        summary = "Review first [a/p/v/e/N]:"
         prompt = "Replacement rule (one line; Enter to cancel):"
         with Terminal(self.root, size=(24, 80)) as t:
             self.start(t, "First draft to discard.")
@@ -675,7 +676,7 @@ class Wizard(unittest.TestCase):
                         self.assertEqual(len(self.diff_blocks(t.output)), 16)
                         self.assertNotIn(b"summary only", t.output)
                     else:
-                        t.until("Review first [a/v/e/N]:")
+                        t.until("Review first [a/p/v/e/N]:")
                         self.assertEqual(self.diff_blocks(t.output), [])
                         self.assertNotIn(b"[y/N]", t.output)
                     self.assertEqual(snapshot(self.root), before)
@@ -715,7 +716,7 @@ class Wizard(unittest.TestCase):
                         t.until("Write 1 file? [y/N]")
                         self.assertNotIn(b"summary only", t.output)
                     else:
-                        t.until("Review first [a/v/e/N]:")
+                        t.until("Review first [a/p/v/e/N]:")
                         self.assertEqual(self.diff_blocks(t.output), [])
                         self.assertNotIn(b"[y/N]", t.output)
                         t.output = b""
@@ -744,6 +745,350 @@ class Wizard(unittest.TestCase):
             t.send("\n")
             t.until("Cancelled. Nothing written.")
             t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    PAGE_HEADER = re.compile(rb"(?m)^Page (\d+)/(\d+) \((\d+) bytes(, continued from previous page)?(, continues on next page)?\):\n")
+    PAGE_MENU = "q: cancel]:"
+    PAGING_SUMMARY = "Review first [a/p/v/e/N]:"
+
+    def full_patch_payload(self, t, count):
+        """Capture exact old-style show_change bytes; remove only PTY ONLCR."""
+        files = "file" if count == 1 else "files"
+        t.until(f"Write {count} {files}? [y/N]", timeout=15)
+        output = t.output.replace(b"\r\n", b"\n")
+        opening = f"Full preview: {count} file change(s). Nothing written.\n".encode()
+        start = output.index(opening) + len(opening)
+        end = output.index(b"\nView files: type v, then Enter.", start)
+        return output[start:end]
+
+    def capture_full_patch(self, rule, count):
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, rule)
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("a\n")
+            payload = self.full_patch_payload(t, count)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+        return payload
+
+    def read_page(self, t):
+        t.until(self.PAGE_MENU)
+        output = t.output.replace(b"\r\n", b"\n")
+        headers = list(self.PAGE_HEADER.finditer(output))
+        self.assertEqual(len(headers), 1, output[:500])
+        h = headers[0]
+        index, count, length = map(int, h.groups()[:3])
+        previous, following = bool(h.group(4)), bool(h.group(5))
+        self.assertTrue(1 <= index <= count)
+        self.assertTrue(1 <= length <= 2048)
+        payload = output[h.end():h.end() + length]
+        self.assertEqual(len(payload), length)
+        payload.decode("utf-8", errors="strict")
+        self.assertLessEqual(payload.count(b"\n") + (not payload.endswith(b"\n")), 12)
+        self.assertEqual(following, index < count and not payload.endswith(b"\n"))
+        if index == 1:
+            self.assertFalse(previous)
+        verb = b"finish" if index == count else b"next"
+        menu = b"\nPage review [Enter: " + verb + b", b: back, a: all, e: edit, q: cancel]:"
+        framing = (b"" if payload.endswith(b"\n") else b"\n") + menu
+        self.assertTrue(output[h.end() + length:].startswith(framing), output[-300:])
+        self.assertNotIn(b"[y/N]", output)
+        return index, count, payload, previous, following
+
+    def next_page(self, t, current):
+        t.output = b""
+        t.send("\n")
+        new = self.read_page(t)
+        self.assertEqual(new[:2], (current[0] + 1, current[1]))
+        self.assertEqual(new[3], current[4])
+        return new
+
+    def collect_remaining_pages(self, t, pages, before):
+        while pages[-1][0] < pages[-1][1]:
+            pages.append(self.next_page(t, pages[-1]))
+            self.assertEqual(snapshot(self.root), before)
+        self.assertEqual(len(pages), pages[-1][1])
+        return b"".join(page[2] for page in pages)
+
+    def finish_paging(self, t, count, before):
+        # Last-page bytes have been emitted already; Enter only switches to
+        # the old write decision, and must never replay the full patch.
+        files = "file" if count == 1 else "files"
+        t.output = b""
+        t.send("\n")
+        t.until(f"Write {count} {files}? [y/N]")
+        self.assertNotIn(b"Full preview:", t.output)
+        self.assertIsNone(self.PAGE_HEADER.search(t.output.replace(b"\r\n", b"\n")))
+        self.assertEqual(self.diff_blocks(t.output), [])
+        self.assertEqual(snapshot(self.root), before)
+
+    def assert_page_prompt_only(self, t, entry, before, message=None):
+        t.output = b""
+        t.send(entry + "\n")
+        t.until(self.PAGE_MENU)
+        output = t.output.replace(b"\r\n", b"\n")
+        self.assertIsNone(self.PAGE_HEADER.search(output), output[:500])
+        self.assertNotIn(b"[y/N]", output)
+        self.assertEqual(self.diff_blocks(output), [])
+        if message:
+            self.assertIn(message.encode(), output)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_paging_132_paths_exact_payload_back_finish_and_separate_consent(self):
+        rule = "List the paged test results."
+        original = self.large_plan_fixture(64).rstrip("\n")
+        self.put(".skillstencil/rules.md", original)
+        before = snapshot(self.root)
+        expected = self.capture_full_patch(rule, 132)
+        blocks = self.diff_blocks(expected)
+        self.assertEqual(len(blocks), 132)
+        self.assertIn(b"  (no final newline)\n", expected)
+        # Noninteractive sync supplies an independent ordering/content oracle
+        # for the generated portion of the old-style preview.
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "project"
+            shutil.copytree(self.root, shadow)
+            (shadow / ".skillstencil/rules.md").write_text(original + f"\n- {rule}\n")
+            sync = subprocess.run([BIN, "sync"], cwd=shadow, capture_output=True, check=True, timeout=10)
+        self.assertEqual(blocks[1:], self.diff_blocks(sync.stdout))
+        self.assertEqual(snapshot(self.root), before)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rule)
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            first = self.read_page(t)
+            self.assertGreater(first[1], 2)
+            self.assertEqual(first[0], 1)
+            self.assert_page_prompt_only(t, "b", before, "Already at the first page.")
+            self.assert_page_prompt_only(t, "y", before, "Finish paging with Enter, or show all diffs with a first.")
+            self.assert_page_prompt_only(t, "v", before)
+            self.assert_page_prompt_only(t, "nonsense", before)
+            second = self.next_page(t, first)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("B\n")
+            self.assertEqual(self.read_page(t), first)
+            self.assertEqual(snapshot(self.root), before)
+            self.assertEqual(self.next_page(t, first), second)
+            pages = [first, second]
+            self.assertEqual(self.collect_remaining_pages(t, pages, before), expected)
+            self.assert_page_prompt_only(t, "YES", before, "Finish paging with Enter, or show all diffs with a first.")
+            self.finish_paging(t, 132, before)
+            # Existing v/f IDs and exact per-file frozen patch remain available
+            # after the user has finished pages, without unlocking writes inside v.
+            t.output = b""
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            numbered = [r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()]
+            self.assertEqual(numbered, [f"{i}. ".encode() + block[0].split(b"  ", 1)[1]
+                                        for i, block in enumerate(blocks, 1)])
+            wanted = [r for r in numbered if b"/review-31/" in r]
+            self.assertEqual(len(wanted), 2)
+            t.output = b""
+            t.send("f REVIEW-31\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual([r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()], wanted)
+            index = int(wanted[1].partition(b". ")[0])
+            t.output = b""
+            t.send(f"{index}\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual(self.diff_blocks(t.output), [blocks[index - 1]])
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("\n")
+            t.until("Write 132 files? [y/N]")
+            self.assertEqual(snapshot(self.root), before)
+            t.send("yes\n")
+            t.until("Applied 132 file change(s).")
+            t.exit()
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_text(), original + f"\n- {rule}\n")
+        self.command("doctor")
+
+    def test_paging_long_utf8_line_crlf_bom_and_full_reveal_from_start(self):
+        old_source = "\ufeff- " + "가🙂" * 2000 + "\r\n"
+        new_source = "\ufeff- " + "나🙃" * 2000 + "\r\n"
+        prefix = "\ufeff# Handwritten 팀 notes\r\n"
+        self.put(".skillstencil/rules.md", old_source)
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\r\n")
+        for path in ("AGENTS.md", "CLAUDE.md"):
+            self.put(path, prefix)
+        self.command("sync", "--apply")
+        self.put(".skillstencil/rules.md", new_source)
+        before = snapshot(self.root)
+        expected = self.capture_full_patch("", 2)
+        self.assertGreater(max(map(len, expected.splitlines())), 2048)
+        self.assertIn("\ufeff- 가🙂".encode(), expected)
+        self.assertIn("\ufeff- 나🙃".encode(), expected)
+        self.assertNotIn(b"\r", expected)  # The original diff's documented LF output.
+        # Explicit a from a middle page restarts the *entire* old full patch.
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, "")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("pages\n")
+            first = self.read_page(t)
+            second = self.next_page(t, first)
+            self.assertTrue(first[4] or second[4])
+            t.output = b""
+            t.send("a\n")
+            self.assertEqual(self.full_patch_payload(t, 2), expected)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("n\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+        # Sequential review covers every exact byte, including mid-line
+        # fragments. Each individual payload decodes as strict UTF-8.
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("P\n")
+            pages = [self.read_page(t)]
+            self.assertEqual(self.collect_remaining_pages(t, pages, before), expected)
+            self.assertTrue(any(p[3] and p[4] for p in pages[1:-1]))
+            self.finish_paging(t, 2, before)
+            t.send("y\n")
+            t.until("Applied 2 file change(s).")
+            t.exit()
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_bytes(), new_source.encode())
+        for path in ("AGENTS.md", "CLAUDE.md"):
+            data = (self.root / path).read_bytes()
+            self.assertTrue(data.startswith(prefix.encode()))
+            self.assertIn(new_source.encode(), data)
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
+        self.command("doctor")
+
+    def test_paging_edit_restarts_review_and_cancel_eof_never_write(self):
+        self.large_plan_fixture(8)
+        before = snapshot(self.root)
+        replacement = "Second draft to review."
+        expected = self.capture_full_patch(replacement, 20)
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, "First draft to discard.")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            first = self.read_page(t)
+            self.next_page(t, first)
+            t.output = b""
+            t.send("e\n")
+            t.until("Replacement rule (one line; Enter to cancel):")
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send(replacement + "\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(self.diff_blocks(t.output), [])
+            t.output = b""
+            t.send("page\n")
+            restart = self.read_page(t)
+            self.assertEqual(restart[0], 1)
+            self.assertEqual(restart[2], expected[:len(restart[2])])
+            self.assertNotIn(b"First draft to discard.", restart[2])
+            self.assert_page_prompt_only(t, "yes", before, "Finish paging with Enter, or show all diffs with a first.")
+            t.send("\x04")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+        for choice in ("q", "n"):
+            with self.subTest(cancel=choice), Terminal(self.root, size=(12, 32)) as t:
+                self.start(t, replacement)
+                t.until(self.PAGING_SUMMARY)
+                t.output = b""
+                t.send("p\n")
+                self.read_page(t)
+                t.send(choice + "\n")
+                t.until("Cancelled. Nothing written.")
+                t.exit()
+            self.assertEqual(snapshot(self.root), before)
+
+    def test_paging_frozen_source_and_destination_edits_abort_apply(self):
+        for changed_path, changed_text in ((".skillstencil/skills/review-03.md", "Another editor changed the source.\n"),
+                                           ("CLAUDE.md", "Another editor changed the destination.\n")):
+            with self.subTest(path=changed_path), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                rule = "Review the frozen patch."
+                self.large_plan_fixture(8)
+                expected = self.capture_full_patch(rule, 20)
+                with Terminal(self.root, size=(24, 80)) as t:
+                    self.start(t, rule)
+                    t.until(self.PAGING_SUMMARY)
+                    t.output = b""
+                    t.send("p\n")
+                    pages = [self.read_page(t)]
+                    self.put(changed_path, changed_text)
+                    changed = snapshot(self.root)
+                    self.assertEqual(self.collect_remaining_pages(t, pages, changed), expected)
+                    self.assertNotIn(changed_text.strip().encode(), expected)
+                    self.finish_paging(t, 20, changed)
+                    t.send("yes\n")
+                    t.until("project changed since preview")
+                    t.exit(2)
+                self.assertEqual(snapshot(self.root), changed)
+
+    def test_paging_page_limit_falls_back_to_read_only_summary_and_full_patch(self):
+        self.large_plan_fixture(64)
+        # Each generated copy has over 1000 short logical lines. More than
+        # 8192 pages at <=12 lines, but well below the raw-byte capture cap.
+        for index in range(64):
+            self.put(f".skillstencil/skills/review-{index:02}.md", "x\n" * 1000)
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "List the test results.")
+            t.until(self.PAGING_SUMMARY)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("p\n")
+            t.until("Review first [a/v/e/N]:", timeout=15)
+            self.assertIn(b"Paged preview unavailable within its memory and page limits.", t.output)
+            self.assertNotIn(b"Paged diffs: type p, then Enter.", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(self.diff_blocks(t.output), [])
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("y\n")
+            t.until("Review first [a/v/e/N]:")
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("a\n")
+            full = self.full_patch_payload(t, 132)
+            self.assertEqual(len(self.diff_blocks(full)), 132)
+            self.assertGreater(full.count(b"+x\n"), 128000 - 1)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_paging_does_not_change_small_or_noninteractive_preview(self):
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.preview(t, "Small ordinary draft.")
+            self.assertNotIn(b"Review first", t.output)
+            self.assertNotIn(b"Page review", t.output)
+            self.assertNotIn(b"type p, then Enter", t.output)
+            self.assertEqual(len(self.diff_blocks(t.output)), 5)
+            t.send("p\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), {})
+        self.large_plan_fixture(64)
+        before = snapshot(self.root)
+        cli = subprocess.run([BIN, "sync"], cwd=self.root, capture_output=True, check=True, timeout=10)
+        self.assertEqual(len(self.diff_blocks(cli.stdout)), 131)
+        self.assertNotIn(b"Page review", cli.stdout)
+        self.assertNotIn(b"summary only", cli.stdout)
+        piped = subprocess.run([BIN], input=b"p\ny\n", cwd=self.root, capture_output=True, check=True, timeout=10)
+        self.assertNotIn(b"Rule (one line", piped.stdout)
+        self.assertNotIn(b"Page review", piped.stdout)
         self.assertEqual(snapshot(self.root), before)
 
     def test_empty_first_rule_cancels(self):
