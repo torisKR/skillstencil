@@ -283,26 +283,32 @@ fn comment_after_line(text: &str, opened: usize, line: usize) -> Result<Option<u
     Ok(None)
 }
 
-// Only check the immediate child after a simple column-zero prose item.
-// Raw HTML can interrupt the root paragraph (up to three spaces) or
-// the item's paragraph (up to three spaces beyond its content column).
-fn terminal_child_comment(mut following: std::str::Lines<'_>, content_col: Option<usize>) -> bool {
-    let Some(line) = following.next() else {
-        return false;
-    };
+// Only check a terminal child after a simple column-zero prose item.
+// Blank lines can separate blocks inside a loose list item. Raw HTML can
+// interrupt the root paragraph (up to three spaces) or the item's paragraph
+// (up to three spaces beyond its content column).
+fn terminal_child_comment_offset(
+    following: std::str::Lines<'_>,
+    content_col: Option<usize>,
+) -> Option<usize> {
+    let mut following = following.enumerate();
+    let (offset, line) = following.find(|(_, line)| !line.trim_matches([' ', '\t']).is_empty())?;
     let text = line.trim_start_matches(' ');
     let indent = line.len() - text.len();
-    ((2..=3).contains(&indent) || content_col.is_some_and(|col| (col..=col + 3).contains(&indent)))
+    (((2..=3).contains(&indent)
+        || content_col.is_some_and(|col| (col..=col + 3).contains(&indent)))
         && text.starts_with("<!--")
         && !text.contains("-->")
         && !text.contains("--!>")
-        && following.all(|line| line.trim_matches([' ', '\t']).is_empty())
+        && following.all(|(_, line)| line.trim_matches([' ', '\t']).is_empty()))
+    .then_some(offset + 1)
 }
 
 fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
     let mut html: Option<HtmlEnd> = None;
     let mut last_blank = true;
     let mut root_paragraph = false;
+    let mut root_atx = false;
     let mut following = source.lines();
     let mut open = None;
     let mut comment_line = None;
@@ -317,6 +323,7 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
         following.next();
         let was_blank = std::mem::replace(&mut last_blank, text.is_empty());
         let in_paragraph = std::mem::take(&mut root_paragraph);
+        let after_root_atx = std::mem::take(&mut root_atx);
         // An opening ATX heading has no paragraph to continue lazily. Only
         // use that guarantee on the next line: an indented child can start one.
         let after_list_atx = list
@@ -349,6 +356,9 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
             continue; // A lazily continued list paragraph still owns its nested examples.
         }
         list = shallow_list(text, indent);
+        // After the generated header, a leading source BOM is content;
+        // it prevents a first-line ATX heading just as it prevents a list marker.
+        root_atx = atx_heading(text) && (index != 0 || !source.starts_with('\u{feff}'));
         if text.starts_with("<!--") {
             comment_line = comment_after_line(text, index + 1, index + 1)?;
             continue;
@@ -374,34 +384,38 @@ fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
                 .filter(|prose| prose.starts_with(char::is_alphabetic))
                 .map(|_| marker_width + 1)
         };
-        let content_col = text
+        let unordered_col = text
             .strip_prefix(['-', '+', '*'])
-            .and_then(|tail| prose_column(tail, 1))
-            .or_else(|| {
-                // Limit ordered markers to the start of a block. A marker
-                // after prose may not actually start a Markdown list.
-                if !was_blank {
-                    return None;
-                }
-                let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
-                if !(1..=9).contains(&digits) {
-                    return None;
-                }
+            .and_then(|tail| prose_column(tail, 1));
+        let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let ordered_col = (1..=9)
+            .contains(&digits)
+            .then(|| {
                 text[digits..]
                     .strip_prefix(['.', ')'])
                     .and_then(|tail| prose_column(tail, digits + 1))
-            });
+            })
+            .flatten();
+        // An ATX heading or blank line ends a block. Only a list
+        // starting at numeric 1 can also interrupt a paragraph.
+        // Keep this bounded to those clear cases rather than guessing
+        // whether an arbitrary previous line was a full Markdown block.
+        let ordered_starts_list =
+            was_blank || after_root_atx || text[..digits].trim_start_matches('0') == "1";
+        let content_col = unordered_col.or(ordered_col.filter(|_| ordered_starts_list));
         let child_col = content_col.filter(|_| index != 0 || !source.starts_with('\u{feff}'));
-        if indent == 0
-            && content_col.is_some()
-            && terminal_child_comment(following.clone(), child_col)
-        {
-            let line = index + 2;
-            return Err(format!(
-                "{}:{line}: close the nested HTML comment with --> on the same line \
-                 before adding a rule. Nothing written.",
-                profile::RULES
-            ));
+        // If an ordered-looking line is just prose, the comment still
+        // can be a raw root block with two or three spaces, but cannot
+        // use a list item's deeper content indentation.
+        if indent == 0 && (unordered_col.is_some() || ordered_col.is_some()) {
+            if let Some(offset) = terminal_child_comment_offset(following.clone(), child_col) {
+                let line = index + offset + 1;
+                return Err(format!(
+                    "{}:{line}: close the nested HTML comment with --> on the same line \
+                     before adding a rule. Nothing written.",
+                    profile::RULES
+                ));
+            }
         }
         root_paragraph = !starts_block(text, !in_paragraph);
         if matching_item_column(text, indent, exact, body)
@@ -805,6 +819,94 @@ mod tests {
         let root_fence = "```md\n- Not a list.\n  <!-- literal";
         let error = has_rule(root_fence, rule, rule).unwrap_err();
         assert!(error.contains("close the Markdown code fence"), "{error}");
+    }
+
+    #[test]
+    fn terminal_raw_child_after_blank_lines_reports_the_opening_line() {
+        let rule = "Test the map.";
+        for (marker, col) in [("-", 2), ("+", 2), ("*", 2), ("1.", 3), ("123)", 5)] {
+            for (nl, gap, offset) in [("\n", "", 2), ("\r\n", " \t\r\n", 3)] {
+                for prefix in ["", "\u{feff}"] {
+                    for indent in 2..=col + 4 {
+                        let source = format!(
+                            "{prefix}{marker} Existing task.{nl}{nl}{gap}{}<!-- note{nl}",
+                            " ".repeat(indent)
+                        );
+                        let result = has_rule(&source, rule, rule);
+                        let raw =
+                            indent <= 3 || (prefix.is_empty() && (col..=col + 3).contains(&indent));
+                        assert_eq!(result.is_err(), raw, "{source:?}: {result:?}");
+                        if raw {
+                            let line = offset + 1;
+                            assert!(result.unwrap_err().starts_with(&format!(
+                                ".skillstencil/rules.md:{line}: close the nested HTML comment"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_ordered_child_respects_heading_and_paragraph_boundaries() {
+        let rule = "Test the map.";
+        for (prefix, marker, hidden) in [
+            ("# Notes\n", "1.", true),
+            ("# Notes\n", "2.", true),
+            ("# Notes\n", "123)", true),
+            ("Paragraph.\n", "1.", true),
+            ("Paragraph.\n", "01.", true),
+            ("Paragraph.\n", "2.", false),
+            ("Paragraph.\n", "123)", false),
+            ("Paragraph.\n2. Not a list.\n", "3.", false),
+            (
+                "\u{feff}# Not a heading in generated section.\n",
+                "2.",
+                false,
+            ),
+            (
+                "\u{feff}# Not a heading in generated section.\n",
+                "1.",
+                true,
+            ),
+            ("\u{feff}# Initial prose.\n# Actual heading.\n", "2.", true),
+        ] {
+            for nl in ["\n", "\r\n"] {
+                let source = format!(
+                    "{prefix}{marker} Existing task.\n\n{}<!-- note\n",
+                    " ".repeat(marker.len() + 2)
+                )
+                .replace('\n', nl);
+                let actual = has_rule(&source, rule, rule);
+                assert_eq!(actual.is_err(), hidden, "{source:?}: {actual:?}");
+                if hidden {
+                    let line = prefix.lines().count() + 3;
+                    assert!(actual.unwrap_err().starts_with(&format!(
+                        ".skillstencil/rules.md:{line}: close the nested HTML comment"
+                    )));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn non_interrupting_ordered_marker_can_still_precede_a_root_comment() {
+        let rule = "Test the map.";
+        for prefix in [
+            "Paragraph.\n",
+            "Paragraph.\n2. Still prose.\n",
+            "\u{feff}# Not a heading in generated section.\n",
+        ] {
+            for indent in 2..=5 {
+                let source = format!(
+                    "{prefix}2. Not a list.\n\n{}<!-- note\n",
+                    " ".repeat(indent)
+                );
+                let result = has_rule(&source, rule, rule);
+                assert_eq!(result.is_err(), indent <= 3, "{source:?}: {result:?}");
+            }
+        }
     }
 
     #[test]
