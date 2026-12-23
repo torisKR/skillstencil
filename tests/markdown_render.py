@@ -1,0 +1,176 @@
+"""Renderer acceptance: python3 tests/markdown_render.py path/to/skillstencil.
+
+Requires Pandoc on PATH. The Rust executable retains no renderer dependency.
+Exercise the real terminal and inspect CommonMark/GFM HTML, not merely the
+presence of rule bytes in the generated files.
+"""
+from html.parser import HTMLParser
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from wizard_pty import BIN, Terminal, snapshot
+
+RULE = "Record the smallest reproducible case."
+FORMATS = ("commonmark", "gfm")
+TARGETS = ("AGENTS.md", "CLAUDE.md")
+
+
+class ListText(HTMLParser):
+    """Collect ordinary list-item text; neither HTML comments nor code count."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.items = 0
+        self.literal = 0
+        self.text = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "li":
+            self.items += 1
+        elif tag in ("code", "pre", "script", "style", "textarea"):
+            self.literal += 1
+
+    def handle_endtag(self, tag):
+        if tag == "li":
+            self.items -= 1
+        elif tag in ("code", "pre", "script", "style", "textarea"):
+            self.literal -= 1
+
+    def handle_data(self, data):
+        if self.items > 0 and self.literal == 0:
+            self.text.append(data)
+
+
+def rendered_rule_count(html):
+    parser = ListText()
+    parser.feed(html)
+    parser.close()
+    return sum(data.count(RULE) for data in parser.text)
+
+
+class MarkdownRender(unittest.TestCase):
+    def put(self, path, text):
+        path = self.root / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    def command(self, *args):
+        result = subprocess.run(
+            [BIN, *args], cwd=self.root, capture_output=True, timeout=10
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def assert_rule_rendered(self):
+        self.assertIn(RULE.encode(), (self.root / ".skillstencil/rules.md").read_bytes())
+        for path in TARGETS:
+            for fmt in FORMATS:
+                with self.subTest(path=path, format=fmt):
+                    data = (self.root / path).read_bytes()
+                    self.assertIn(RULE.encode(), data)
+                    result = subprocess.run(
+                        ["pandoc", "--from", fmt, "--to", "html5", "--wrap=none"],
+                        input=data, capture_output=True, timeout=10, check=True,
+                    )
+                    html = result.stdout.decode("utf-8")
+                    self.assertEqual(rendered_rule_count(html), 1, html)
+
+    def test_renderer_oracle_rejects_hidden_text_and_code(self):
+        # Sanity-check this independent oracle; raw byte presence is not enough.
+        self.assertEqual(rendered_rule_count(f"<ul><li>{RULE}</li></ul>"), 1)
+        self.assertEqual(rendered_rule_count(f"<!-- <ul><li>{RULE}</li></ul> -->"), 0)
+        self.assertEqual(rendered_rule_count(f"<pre><code>- {RULE}</code></pre>"), 0)
+        self.assertEqual(rendered_rule_count(f"<ul><li><code>{RULE}</code></li></ul>"), 0)
+
+    def test_accepted_wizard_rule_is_rendered_in_each_target(self):
+        for label, source in (
+            ("plain", "# Team\n- Existing rule.\n"),
+            ("closed-root-comment", "# Team\n<!-- private note\n-->\n"),
+            ("closed-list-comment", "- Existing rule.\n  <!-- editor note -->\n"),
+            ("closed-loose-list-comment", "- Existing rule.\n\n  <!-- editor note -->\n"),
+            ("literal-loose-list-child", "- Existing rule.\n\n      <!-- literal code\n"),
+            ("non-interrupting-ordered-marker", "Intro prose.\n2. Not a list.\n\n    <!-- literal code\n"),
+            ("closed-fence", "# Examples\n```md\n- Example.\n```\n"),
+            ("bom-crlf", "\ufeff# 팀\r\n- 이전 규칙.\r\n"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as sub:
+                self.root = Path(sub).resolve()
+                self.put(".skillstencil/rules.md", source)
+                self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                self.put("AGENTS.md", "# Handwritten notes\n<!-- closed note -->\n")
+                self.put("CLAUDE.md", "# Team example\n```md\n- Example.\n```\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until("[y/N]")
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("yes\n")
+                    t.until("Applied 3 file change(s)")
+                    t.exit()
+                self.assert_rule_rendered()
+                self.command("doctor")
+
+    def test_unsafe_append_has_no_consent_prompt_or_writes(self):
+        for label, source in (
+            ("root-fence", "# Notes\n```md\n- Example.\n"),
+            ("root-comment", "<!-- editor note\n"),
+            ("list-comment", "- Existing rule.\n  <!-- editor note\n"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as sub:
+                self.root = Path(sub).resolve()
+                self.put(".skillstencil/rules.md", source)
+                self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until("Nothing written.")
+                    t.exit(2)
+                    self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_loose_comment_rejection_and_manual_recovery_render(self):
+        # A blank line creates a loose list; a subsequent raw HTML comment
+        # may continue to hide HTML after Markdown has already left the list.
+        for label, source in (
+            ("unordered-gap", "# Notes\n- Existing task.\n\n  <!-- editor note"),
+            ("ordered-after-heading", "# Notes\n2. Existing task.\n\n    <!-- editor note"),
+            ("ordered-after-paragraph", "Intro prose.\n1. Existing task.\n\n    <!-- editor note"),
+            ("bom-crlf-multiple-gaps", "\ufeff# 팀\r\n+ 기존 규칙.\r\n \t\r\n\r\n     <!-- editor note\r\n\r\n"),
+            ("long-ordered-gap", "123456789) Existing task.\n\n           <!-- editor note"),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as sub:
+                self.root = Path(sub).resolve()
+                self.put(".skillstencil/rules.md", source)
+                self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until("close the nested HTML comment")
+                    t.exit(2)
+                    self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+
+                # The user, not the CLI, closes their handwritten note.
+                self.put(".skillstencil/rules.md", source.replace("<!-- editor note", "<!-- editor note -->"))
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until("[y/N]")
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("yes\n")
+                    t.until("Applied 3 file change(s)")
+                    t.exit()
+                self.assert_rule_rendered()
+                self.command("doctor")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
