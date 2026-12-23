@@ -341,7 +341,7 @@ class Wizard(unittest.TestCase):
         before = snapshot(self.root)
         with Terminal(self.root, size=(12, 32)) as t:
             self.start(t, "List the test results.")
-            t.until("Review first [a/p/v/e/N]:")
+            t.until("Review first [a/p/v/m/e/N]:")
             self.assertIn(b"Preview: 132 file change(s).", t.output)
             self.assertNotIn(b"[y/N]", t.output)
             self.assertEqual(snapshot(self.root), before)
@@ -528,16 +528,16 @@ class Wizard(unittest.TestCase):
         self.assertEqual(len(expected), 22)
         self.assertEqual(len({b[0] for b in expected}), 22)
         self.assertEqual(snapshot(self.root), before)
-        summary = "Review first [a/p/v/e/N]:"
+        summary = "Review first [a/p/v/m/e/N]:"
         with Terminal(self.root, size=(12, 32)) as t:
             self.start(t, rule)
             t.until(summary)
             self.assertIn(b"Large preview: summary only.", t.output)
             self.assertIn(b"Preview: 22 file change(s). Nothing written.", t.output)
             self.assertIn(b"Create: 21  Update: 1", t.output)
-            menu = [row.rstrip() for row in t.output.splitlines()[-6:]]
+            menu = [row.rstrip() for row in t.output.splitlines()[-7:]]
             self.assertTrue(all(len(row) <= 32 for row in menu), menu)
-            self.assertEqual(menu[-1], b"Review first [a/p/v/e/N]:")
+            self.assertEqual(menu[-1], b"Review first [a/p/v/m/e/N]:")
             self.assertEqual(self.diff_blocks(t.output), [])
             self.assertNotIn(b"[y/N]", t.output)
             for early in ("y", "YeS"):
@@ -605,7 +605,7 @@ class Wizard(unittest.TestCase):
     def test_large_plan_edit_resets_reveal_and_stale_plan_never_writes(self):
         self.large_plan_fixture(8)
         before = snapshot(self.root)
-        summary = "Review first [a/p/v/e/N]:"
+        summary = "Review first [a/p/v/m/e/N]:"
         prompt = "Replacement rule (one line; Enter to cancel):"
         with Terminal(self.root, size=(24, 80)) as t:
             self.start(t, "First draft to discard.")
@@ -676,7 +676,7 @@ class Wizard(unittest.TestCase):
                         self.assertEqual(len(self.diff_blocks(t.output)), 16)
                         self.assertNotIn(b"summary only", t.output)
                     else:
-                        t.until("Review first [a/p/v/e/N]:")
+                        t.until("Review first [a/p/v/m/e/N]:")
                         self.assertEqual(self.diff_blocks(t.output), [])
                         self.assertNotIn(b"[y/N]", t.output)
                     self.assertEqual(snapshot(self.root), before)
@@ -716,7 +716,7 @@ class Wizard(unittest.TestCase):
                         t.until("Write 1 file? [y/N]")
                         self.assertNotIn(b"summary only", t.output)
                     else:
-                        t.until("Review first [a/p/v/e/N]:")
+                        t.until("Review first [a/p/v/m/e/N]:")
                         self.assertEqual(self.diff_blocks(t.output), [])
                         self.assertNotIn(b"[y/N]", t.output)
                         t.output = b""
@@ -749,7 +749,7 @@ class Wizard(unittest.TestCase):
 
     PAGE_HEADER = re.compile(rb"(?m)^Page (\d+)/(\d+) \((\d+) bytes(, continued from previous page)?(, continues on next page)?\):\n")
     PAGE_MENU = "q: cancel]:"
-    PAGING_SUMMARY = "Review first [a/p/v/e/N]:"
+    PAGING_SUMMARY = "Review first [a/p/v/m/e/N]:"
 
     def full_patch_payload(self, t, count):
         """Capture exact old-style show_change bytes; remove only PTY ONLCR."""
@@ -1046,7 +1046,7 @@ class Wizard(unittest.TestCase):
             self.assertEqual(snapshot(self.root), before)
             t.output = b""
             t.send("p\n")
-            t.until("Review first [a/v/e/N]:", timeout=15)
+            t.until("Review first [a/v/m/e/N]:", timeout=15)
             self.assertIn(b"Paged preview unavailable within its memory and page limits.", t.output)
             self.assertNotIn(b"Paged diffs: type p, then Enter.", t.output)
             self.assertNotIn(b"[y/N]", t.output)
@@ -1054,7 +1054,7 @@ class Wizard(unittest.TestCase):
             self.assertEqual(snapshot(self.root), before)
             t.output = b""
             t.send("y\n")
-            t.until("Review first [a/v/e/N]:")
+            t.until("Review first [a/v/m/e/N]:")
             self.assertIn(b"Show all diffs with a first.", t.output)
             self.assertNotIn(b"[y/N]", t.output)
             self.assertEqual(snapshot(self.root), before)
@@ -1090,6 +1090,432 @@ class Wizard(unittest.TestCase):
         self.assertNotIn(b"Rule (one line", piped.stdout)
         self.assertNotIn(b"Page review", piped.stdout)
         self.assertEqual(snapshot(self.root), before)
+
+    BATCH_RULES = ".skillstencil/rules.md"
+    BATCH_CATALOG = ".skillstencil/skills.tsv"
+    BATCH_ADD = "Additional rule (one line; Enter to keep draft):"
+    BATCH_MENU = b"Add rule: type m, then Enter."
+    BATCH_LIMIT = "Draft limit reached (64 rules or 16 KiB of input)."
+
+    def batch_review(self, t, changes, entries=None, large=False):
+        t.until(f"Preview: {changes} file change(s). Nothing written.")
+        t.until(self.PAGING_SUMMARY if large else "[y/N]")
+        self.assertIn(self.BATCH_MENU, t.output)
+        if entries is not None and entries > 1:
+            self.assertIn(f"Draft entries: {entries}. Repeated/saved rules are not added twice.".encode(), t.output)
+        if large:
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(self.diff_blocks(t.output), [])
+
+    def add_batch_rule(self, t, rule, changes, entries=None, large=False, alias="m", message=None):
+        t.output = b""
+        t.send(alias + "\n")
+        t.until(self.BATCH_ADD)
+        self.assertNotIn(b"[y/N]", t.output)
+        t.output = b""
+        t.send(rule + "\n")
+        self.batch_review(t, changes, entries, large)
+        if message:
+            self.assertIn(message.encode(), t.output)
+
+    def confirm_batch(self, t, changes, before):
+        self.assertEqual(snapshot(self.root), before)
+        t.output = b""
+        t.send("yes\n")
+        t.until(f"Applied {changes} file change(s).")
+        t.exit()
+        after = snapshot(self.root)
+        changed = [path for path in before.keys() | after.keys()
+                   if (isinstance(before.get(path), bytes) or isinstance(after.get(path), bytes))
+                   and before.get(path) != after.get(path)]
+        self.assertEqual(len(changed), changes)
+        self.command("doctor")
+        self.assertEqual(snapshot(self.root), after)
+        return after
+
+    def assert_batch_rule_lines(self, rules):
+        expected = ["- " + rule for rule in rules]
+        saved = (self.root / self.BATCH_RULES).read_text().splitlines()
+        self.assertEqual(saved[-len(expected):], expected)
+        for path in (self.BATCH_RULES, "AGENTS.md", "CLAUDE.md"):
+            lines = (self.root / path).read_text().splitlines()
+            for rule in expected:
+                self.assertEqual(lines.count(rule), 1, (path, rule))
+
+    def test_batch_three_and_five_rules_single_session_and_consent(self):
+        for existing in (False, True):
+            for count in (3, 5):
+                with self.subTest(existing=existing, count=count), tempfile.TemporaryDirectory() as tmp:
+                    self.root = Path(tmp).resolve()
+                    if existing:
+                        self.command("init", "--apply")
+                        self.command("sync", "--apply")
+                    before = snapshot(self.root)
+                    rules = [f"Batch rule {i + 1:02}." for i in range(count)]
+                    changes = 3 if existing else 5
+                    with Terminal(self.root, size=(12, 32)) as t:
+                        self.start(t, rules[0])
+                        self.batch_review(t, changes)
+                        self.assertEqual(snapshot(self.root), before)
+                        for i, rule in enumerate(rules[1:], 2):
+                            self.add_batch_rule(t, rule, changes, entries=i)
+                            self.assertEqual(snapshot(self.root), before)
+                        after = self.confirm_batch(t, changes, before)
+                    self.assert_batch_rule_lines(rules)
+                    self.command("sync", "--apply")
+                    self.assertEqual(snapshot(self.root), after)
+
+    def test_batch_duplicate_existing_order_and_blank_additional_repreview(self):
+        original = "# Team\n- Already saved rule.\n"
+        self.put(self.BATCH_RULES, original)
+        self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        first, second = "First batch rule.", "Second batch rule."
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, first)
+            self.batch_review(t, 3)
+            for i, rule in enumerate((second, "- " + first, "Already saved rule.", second), 2):
+                self.add_batch_rule(t, rule, 3, entries=i, alias="more" if i == 2 else "m")
+                self.assertEqual(snapshot(self.root), before)
+            blocks = self.diff_blocks(t.output)
+            for rule in (first, second):
+                self.assertEqual(t.output.splitlines().count(("+- " + rule).encode()), 3)
+            self.assertNotIn(b"+- Already saved rule.", t.output)
+            self.add_batch_rule(t, "", 3, entries=5, message="Draft unchanged. Nothing written.")
+            self.assertEqual(self.diff_blocks(t.output), blocks)
+            self.confirm_batch(t, 3, before)
+        self.assertEqual((self.root / self.BATCH_RULES).read_text(), original + "- " + first + "\n- " + second + "\n")
+        self.assert_batch_rule_lines([first, second])
+
+    def test_batch_command_like_initial_and_additional_inputs_remain_literal(self):
+        rules = ["m", "y", "e", "p", "a", "v", "q", "n"]
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rules[0])
+            self.batch_review(t, 5)
+            self.assertEqual(snapshot(self.root), before)
+            for i, rule in enumerate(rules[1:] + ["m"], 2):
+                self.add_batch_rule(t, rule, 5, entries=i)
+                self.assertEqual(snapshot(self.root), before)
+            self.assertEqual(t.output.splitlines().count(b"+- m"), 3)
+            self.assertEqual(t.output.splitlines().count(b"+- y"), 3)
+            self.confirm_batch(t, 5, before)
+        self.assert_batch_rule_lines(rules)
+
+    def test_batch_edit_discards_entire_draft_and_additional_eof_cancels(self):
+        before = snapshot(self.root)
+        replacement = "Replacement rule (one line; Enter to cancel):"
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel), Terminal(self.root, size=(12, 32)) as t:
+                self.start(t, "Discard first.")
+                self.batch_review(t, 5)
+                self.add_batch_rule(t, "Discard second.", 5, entries=2)
+                t.output = b""
+                t.send("e\n")
+                t.until(replacement)
+                self.assertIn(b"Draft batch discarded. Nothing written.", t.output)
+                t.output = b""
+                t.send("Replacement only.\n")
+                self.batch_review(t, 5)
+                self.assertNotIn(b"Discard first.", t.output)
+                self.assertNotIn(b"Discard second.", t.output)
+                self.assertEqual(snapshot(self.root), before)
+                if cancel:
+                    t.output = b""
+                    t.send("m\n")
+                    t.until(self.BATCH_ADD)
+                    t.send("\x04")
+                    t.until("Cancelled. Nothing written.")
+                    t.exit()
+                    self.assertEqual(snapshot(self.root), before)
+                else:
+                    self.add_batch_rule(t, "Replacement companion.", 5, entries=2)
+                    self.confirm_batch(t, 5, before)
+        self.assert_batch_rule_lines(["Replacement only.", "Replacement companion."])
+        self.assertNotIn("Discard", (self.root / self.BATCH_RULES).read_text())
+
+    def test_batch_blank_and_duplicate_existing_noop_stay_noop(self):
+        self.put(self.BATCH_RULES, "# Team\n- Already saved.\n")
+        self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        for rule in ("", "Already saved.", "- Already saved."):
+            with self.subTest(rule=rule), Terminal(self.root, size=(12, 32)) as t:
+                self.start(t, rule)
+                t.until("Already up to date. Nothing written.")
+                t.exit()
+                self.assertNotIn(self.BATCH_MENU, t.output)
+                self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(snapshot(self.root), before)
+        # Blank existing input with real sync drift is reviewable. Adding a
+        # rule does not create a fictitious empty draft entry.
+        (self.root / "CLAUDE.md").unlink()
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, "")
+            self.batch_review(t, 1)
+            self.add_batch_rule(t, "New rule after blank starting drift.", 3)
+            self.assertNotIn(b"Draft entries: 2.", t.output)
+            self.confirm_batch(t, 3, before)
+        self.assert_batch_rule_lines(["New rule after blank starting drift."])
+
+    def test_batch_crlf_bom_no_final_lf_preserved_across_multiple_rules(self):
+        original = "\ufeff# 팀\r\n- Existing rule."
+        prefix = "\ufeff# Local handwritten note\r\n"
+        rules = ["First CRLF batch rule.", "Second CRLF batch rule."]
+        self.put(self.BATCH_RULES, original)
+        self.put(self.BATCH_CATALOG, "# Empty catalog.\r\n")
+        for path in ("AGENTS.md", "CLAUDE.md"):
+            self.put(path, prefix)
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, rules[0])
+            self.batch_review(t, 3)
+            self.add_batch_rule(t, rules[1], 3, entries=2)
+            self.confirm_batch(t, 3, before)
+        expected = original + "\r\n" + "".join("- " + rule + "\r\n" for rule in rules)
+        self.assertEqual((self.root / self.BATCH_RULES).read_bytes(), expected.encode())
+        for path in ("AGENTS.md", "CLAUDE.md"):
+            data = (self.root / path).read_bytes()
+            self.assertTrue(data.startswith(prefix.encode()))
+            self.assertIn(expected.encode(), data)
+            self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
+
+    def test_batch_exact_64_entry_cap_and_65th_rejected_without_write(self):
+        before = snapshot(self.root)
+        rules = [f"Cap rule {i:02}." for i in range(1, 65)]
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rules[0])
+            self.batch_review(t, 5)
+            for i, rule in enumerate(rules[1:], 2):
+                self.add_batch_rule(t, rule, 5, entries=i)
+                self.assertEqual(snapshot(self.root), before)
+            self.add_batch_rule(t, "Cap rule 65 must not appear.", 5, entries=64, message=self.BATCH_LIMIT)
+            self.assertNotIn(b"+- Cap rule 65 must not appear.", t.output)
+            self.confirm_batch(t, 5, before)
+        self.assert_batch_rule_lines(rules)
+        self.assertNotIn("Cap rule 65", (self.root / self.BATCH_RULES).read_text())
+
+    def test_batch_exact_16_kib_raw_input_cap_with_duplicate_utf8_entries(self):
+        before = snapshot(self.root)
+        # Keep individual UTF-8 input lines short for Unix PTY line-buffer
+        # portability. 32 * 512 bytes reaches the byte cap below the 64-entry cap.
+        rule = "가" * 170 + "XY"
+        self.assertEqual(len(rule.encode()), 512)
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, rule)
+            self.batch_review(t, 5)
+            for i in range(2, 33):
+                self.add_batch_rule(t, rule, 5, entries=i)
+                self.assertEqual(snapshot(self.root), before)
+            self.assertEqual(t.output.splitlines().count(("+- " + rule).encode()), 3)
+            self.add_batch_rule(t, "Z", 5, entries=32, message=self.BATCH_LIMIT)
+            self.assertNotIn(b"+- Z", t.output)
+            self.confirm_batch(t, 5, before)
+        self.assert_batch_rule_lines([rule])
+        self.assertEqual((self.root / self.BATCH_RULES).read_text(), "# Project rules\n- " + rule + "\n")
+
+    def test_batch_invalid_additional_and_source_cap_keep_previous_draft(self):
+        # The raw-input and canonical-source caps are independent. Both an
+        # invalid additional item and a too-large source must retain the draft.
+        header = "# Team\n- "
+        original = header + "x" * (16 * 1024 - 30 - len(header) - 1) + "\n"
+        self.assertEqual(len(original.encode()), 16 * 1024 - 30)
+        self.put(self.BATCH_RULES, original)
+        self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+        self.command("sync", "--apply")
+        before = snapshot(self.root)
+        first = "Short valid rule."
+        with Terminal(self.root, size=(24, 80)) as t:
+            self.start(t, first)
+            self.batch_review(t, 3)
+            blocks = self.diff_blocks(t.output)
+            for rule, error in (("@import", "Additional rule not added:"),
+                                ("Rule would make canonical file exceed its allowed size.", "exceeds 16 KiB")):
+                self.add_batch_rule(t, rule, 3, message="Previous draft retained. Nothing written.")
+                self.assertIn(error.encode(), t.output)
+                self.assertEqual(self.diff_blocks(t.output), blocks)
+                self.assertEqual(snapshot(self.root), before)
+            self.confirm_batch(t, 3, before)
+        self.assertEqual((self.root / self.BATCH_RULES).read_text(), original + "- " + first + "\n")
+
+    def test_batch_large_summary_view_full_and_pages_reset_on_additional_rule(self):
+        original = self.large_plan_fixture(9)
+        rules = ["First large draft.", "Second large draft.", "Third large draft.", "Fourth large draft."]
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rules[0])
+            self.batch_review(t, 22, large=True)
+            t.output = b""
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            numbered = [r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()]
+            self.assertEqual(len(numbered), 22)
+            t.output = b""
+            t.send("f REVIEW-03\n")
+            t.until("File number (Enter: back):")
+            wanted = [r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()]
+            self.assertEqual(len(wanted), 2)
+            t.output = b""
+            t.send("m\n")
+            t.until("File number (Enter: back):")
+            self.assertIn(b"Choose a listed file number.", t.output)
+            self.assertNotIn(self.BATCH_ADD.encode(), t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("\n")
+            t.until(self.PAGING_SUMMARY)
+            self.add_batch_rule(t, rules[1], 22, entries=2, large=True)
+            t.output = b""
+            t.send("y\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("a\n")
+            t.until("Write 22 files? [y/N]")
+            self.assertIn(self.BATCH_MENU, t.output)
+            for rule in rules[:2]:
+                self.assertEqual(t.output.splitlines().count(("+- " + rule).encode()), 3)
+            self.assertEqual(snapshot(self.root), before)
+            self.add_batch_rule(t, rules[2], 22, entries=3, large=True)
+            t.output = b""
+            t.send("p\n")
+            page = self.read_page(t)
+            self.assertEqual(page[0], 1)
+            self.assert_page_prompt_only(t, "m", before)
+            self.assertNotIn(self.BATCH_ADD.encode(), t.output)
+            payload = self.collect_remaining_pages(t, [page], before)
+            for rule in rules[:3]:
+                self.assertEqual(payload.splitlines().count(("+- " + rule).encode()), 3)
+            self.finish_paging(t, 22, before)
+            self.add_batch_rule(t, rules[3], 22, entries=4, large=True)
+            # Stable viewer IDs on the rebuilt plan, and no implicit review.
+            t.output = b""
+            t.send("v\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual([r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()], numbered)
+            t.output = b""
+            t.send("f review-03\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual([r for r in t.output.splitlines() if r.partition(b". ")[0].isdigit()], wanted)
+            t.output = b""
+            t.send("\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertNotIn(b"[y/N]", t.output)
+            t.output = b""
+            t.send("p\n")
+            page = self.read_page(t)
+            self.assertEqual(page[0], 1)
+            payload = self.collect_remaining_pages(t, [page], before)
+            for rule in rules:
+                self.assertEqual(payload.splitlines().count(("+- " + rule).encode()), 3)
+            self.finish_paging(t, 22, before)
+            self.confirm_batch(t, 22, before)
+        self.assertEqual((self.root / self.BATCH_RULES).read_text(), original + "".join("- " + rule + "\n" for rule in rules))
+        self.assert_batch_rule_lines(rules)
+
+    def test_batch_output_cap_retains_prior_draft_and_requires_fresh_review(self):
+        max_bytes = 256 * 1024
+        original = "# Project rules\n- Read the test notes.\n"
+        first, second = "First near target cap.", "Second would exceed target cap."
+        # Measure actual rendered output, not an assumed managed header size.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp).resolve()
+            self.put(self.BATCH_RULES, original + "- " + first + "\n")
+            self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+            self.command("sync", "--apply")
+            overhead = (self.root / "AGENTS.md").stat().st_size
+        header = "# Large handwritten notes\n"
+        prefix = header + "x" * (max_bytes - 1 - overhead - len(header) - 1) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root = Path(tmp).resolve()
+            self.put(self.BATCH_RULES, original + "- " + first + "\n")
+            self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+            self.put("AGENTS.md", prefix)
+            self.command("sync", "--apply")
+            self.assertEqual((self.root / "AGENTS.md").stat().st_size, max_bytes)
+        for confirm in (False, True):
+            with self.subTest(confirm=confirm), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                self.put(self.BATCH_RULES, original)
+                self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+                self.put("AGENTS.md", prefix)
+                self.command("sync", "--apply")
+                self.assertLess((self.root / "AGENTS.md").stat().st_size, max_bytes)
+                # Pending skill changes make a summary-only plan. A rejected
+                # extra item must invalidate already completed full review.
+                self.assertEqual(self.large_plan_fixture(9), original)
+                before = snapshot(self.root)
+                with Terminal(self.root, size=(12, 32)) as t:
+                    self.start(t, first)
+                    self.batch_review(t, 22, large=True)
+                    t.output = b""
+                    t.send("a\n")
+                    t.until("Write 22 files? [y/N]")
+                    blocks = self.diff_blocks(t.output)
+                    self.assertEqual(len(blocks), 22)
+                    self.assertEqual(t.output.splitlines().count(("+- " + first).encode()), 3)
+                    self.add_batch_rule(t, second, 22, large=True, message="Previous draft retained. Nothing written.")
+                    self.assertIn(b"Additional rule not added: AGENTS.md: output exceeds 256 KiB", t.output)
+                    self.assertEqual(snapshot(self.root), before)
+                    t.output = b""
+                    t.send("yes\n")
+                    t.until(self.PAGING_SUMMARY)
+                    self.assertIn(b"Show all diffs with a first.", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertEqual(self.diff_blocks(t.output), [])
+                    self.assertEqual(snapshot(self.root), before)
+                    t.output = b""
+                    t.send("a\n")
+                    t.until("Write 22 files? [y/N]")
+                    self.assertEqual(self.diff_blocks(t.output), blocks)
+                    self.assertNotIn(("+- " + second).encode(), t.output)
+                    if confirm:
+                        self.confirm_batch(t, 22, before)
+                    else:
+                        t.send("\n")
+                        t.until("Cancelled. Nothing written.")
+                        t.exit()
+                        self.assertEqual(snapshot(self.root), before)
+                if confirm:
+                    self.assertEqual((self.root / "AGENTS.md").stat().st_size, max_bytes)
+                    self.assertEqual((self.root / self.BATCH_RULES).read_text(), original + "- " + first + "\n")
+
+    def test_batch_prior_draft_invalidated_by_external_edit_aborts_without_writes(self):
+        # Use the established fence conflicts (not any later raw-HTML guard).
+        for path, error in (("AGENTS.md", "AGENTS.md: close the handwritten Markdown code fence opened at line 1"),
+                            (self.BATCH_RULES, ".skillstencil/rules.md: close the Markdown code fence before adding a rule.")):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                self.put(self.BATCH_RULES, "# Team\n- Existing rule.\n")
+                self.put(self.BATCH_CATALOG, "# Empty catalog.\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root, size=(24, 80)) as t:
+                    self.start(t, "First valid draft.")
+                    self.batch_review(t, 3)
+                    self.assertEqual(snapshot(self.root), before)
+                    t.output = b""
+                    t.send("m\n")
+                    t.until(self.BATCH_ADD)
+                    owner_path = self.root / path
+                    if path == "AGENTS.md":
+                        owner_path.write_bytes(b"```md\nOwner private note.\n" + owner_path.read_bytes())
+                    else:
+                        self.put(path, "# Team\n```md\nOwner private note.\n")
+                    changed = snapshot(self.root)
+                    t.output = b""
+                    t.send("Another valid draft rule.\n")
+                    t.until(error)
+                    t.exit(2)
+                    self.assertNotIn(b"Previous draft retained.", t.output)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertNotIn(b"Preview:", t.output)
+                    self.assertNotIn(b"Owner private note.", t.output)
+                self.assertEqual(snapshot(self.root), changed)
 
     def test_empty_first_rule_cancels(self):
         with Terminal(self.root) as t:
