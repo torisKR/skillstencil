@@ -108,6 +108,7 @@ fn matching_item_column(text: &str, indent: usize, exact: &str, body: &str) -> O
 enum HtmlEnd {
     Blank,
     Delimiter(&'static str),
+    RawTag(&'static str),
 }
 
 impl HtmlEnd {
@@ -151,7 +152,7 @@ impl HtmlEnd {
                 && !name[n..].starts_with("/>")
                 && name[..n].eq_ignore_ascii_case(tag)
             {
-                return Some(Self::Delimiter(end));
+                return Some(Self::RawTag(end));
             }
         }
         let rest = &name[n..];
@@ -184,7 +185,7 @@ impl HtmlEnd {
     fn ends(self, text: &str) -> bool {
         match self {
             Self::Blank => text.is_empty(),
-            Self::Delimiter(end) => text
+            Self::Delimiter(end) | Self::RawTag(end) => text
                 .as_bytes()
                 .windows(end.len())
                 .any(|s| s.eq_ignore_ascii_case(end.as_bytes())),
@@ -300,8 +301,13 @@ fn terminal_child_comment_offset(
     .then_some(offset + 1)
 }
 
+pub(crate) enum OpenRootBlock {
+    Fence(usize),
+    RawTag { line: usize, closing: &'static str },
+}
+
 enum ScanError {
-    OpenFence(usize),
+    OpenRoot(OpenRootBlock),
     Other(String),
 }
 
@@ -313,26 +319,31 @@ impl From<String> for ScanError {
 
 pub(crate) fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
     scan(source, Some((exact, body))).map_err(|e| match e {
-        ScanError::OpenFence(_) => format!(
+        ScanError::OpenRoot(OpenRootBlock::Fence(_)) => format!(
             "{}: close the Markdown code fence before adding a rule. Nothing written.",
+            profile::RULES
+        ),
+        ScanError::OpenRoot(OpenRootBlock::RawTag { closing, .. }) => format!(
+            "{}: close the HTML block with {closing} before adding a rule. Nothing written.",
             profile::RULES
         ),
         ScanError::Other(message) => message,
     })
 }
 
-// A generated section starts at the root. Of fenced blocks, only a
-// still-open root fence before that section can absorb it. Don't apply the wizard's rule-append
-// checks to handwritten prose, which may have unrelated HTML.
-pub(crate) fn open_root_fence_line(source: &str) -> Option<usize> {
+// The generated section starts at the root. Reject an open root fence or
+// existing scanner-recognized type-1 HTML block (pre/script/style/textarea)
+// with no literal closing delimiter before the section. Other HTML/Markdown
+// structures, including same-line reopenings, are outside this shallow check.
+pub(crate) fn open_root_block(source: &str) -> Option<OpenRootBlock> {
     match scan(source, None) {
-        Err(ScanError::OpenFence(line)) => Some(line),
+        Err(ScanError::OpenRoot(block)) => Some(block),
         _ => None,
     }
 }
 
 fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
-    let mut html: Option<HtmlEnd> = None;
+    let mut html: Option<(HtmlEnd, usize)> = None;
     let mut last_blank = true;
     let mut root_paragraph = false;
     let mut root_atx = false;
@@ -356,7 +367,7 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
         let after_list_atx = list
             .as_mut()
             .is_some_and(|item| std::mem::take(&mut item.opening_atx));
-        if let Some(end) = html {
+        if let Some((end, _)) = html {
             if end.ends(text) {
                 html = None;
             }
@@ -407,7 +418,7 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
         }
         if let Some(end) = HtmlEnd::starts(text, !in_paragraph) {
             if !end.ends(text) {
-                html = Some(end);
+                html = Some((end, index + 1));
             }
             continue;
         }
@@ -463,10 +474,13 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
             }
         }
     }
-    if let Some(end) = html {
+    if let Some((end, line)) = html {
         let remedy = match end {
             HtmlEnd::Blank => "add a blank line after the HTML block".to_string(),
             HtmlEnd::Delimiter(close) => format!("close the HTML block with {close}"),
+            HtmlEnd::RawTag(closing) => {
+                return Err(ScanError::OpenRoot(OpenRootBlock::RawTag { line, closing }));
+            }
         };
         return Err(format!(
             "{}: {remedy} before adding a rule. Nothing written.",
@@ -475,7 +489,7 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
         .into());
     }
     if let Some((_, _, line)) = open {
-        return Err(ScanError::OpenFence(line));
+        return Err(ScanError::OpenRoot(OpenRootBlock::Fence(line)));
     }
     if let Some(line) = comment_line {
         return Err(format!(
@@ -485,4 +499,32 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
         .into());
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod root_block_tests {
+    use super::{has_rule, open_root_block, OpenRootBlock};
+    use crate::profile;
+
+    #[test]
+    fn unclosed_root_type_one_html_tracks_physical_opener_line() {
+        for tag in ["pre", "script", "style", "textarea"] {
+            let upper = tag.to_ascii_uppercase();
+            let closing = format!("</{tag}>");
+            let open = format!("\u{feff}# Notes\r\n\r\n  <{upper}>\r\nExample.\r\n");
+            assert!(matches!(
+                open_root_block(&open),
+                Some(OpenRootBlock::RawTag { line: 3, closing: close }) if close == closing
+            ));
+            assert!(open_root_block(&format!("{open}</{upper}>\r\n")).is_none());
+            assert!(open_root_block(&format!("    <{tag}>\n")).is_none());
+            assert!(open_root_block(&format!("```html\n<{tag}>\n```\n")).is_none());
+            assert_eq!(
+                has_rule(&open, "New rule.", "New rule.").unwrap_err(),
+                format!("{}: close the HTML block with {closing} before adding a rule. Nothing written.", profile::RULES)
+            );
+        }
+        assert!(open_root_block("<div>\n").is_none());
+        assert!(open_root_block("Example <script>\n").is_none());
+    }
 }
