@@ -171,6 +171,66 @@ class MarkdownRender(unittest.TestCase):
                 self.assert_rule_rendered()
                 self.command("doctor")
 
+    def test_handwritten_root_fence_rejection_and_manual_recovery_render(self):
+        # A destination fence is different from a fence in the canonical
+        # rules file: it can swallow an otherwise valid managed block.
+        for name, original, closing, sibling, existing in (
+            ("AGENTS.md", "\ufeff```md\r\nPrivate example.\r\n", "```\r\n",
+             "Title\n===\n2. Item\n   ~~~text\n   Child example.\n", False),
+            ("CLAUDE.md", "Paragraph.\n2. Not a list.\n   ~~~~text\nPrivate example.\n   ~~~\n",
+             "~~~~\n", "- Item\n  ```md\n  Child example.\n", True),
+        ):
+            with self.subTest(target=name, existing=existing), tempfile.TemporaryDirectory() as sub:
+                self.root = Path(sub).resolve()
+                other = next(path for path in TARGETS if path != name)
+                fixed = original + closing
+                self.put(".skillstencil/rules.md", "# Team\n- Existing rule.\n")
+                self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                self.put(other, sibling)
+                self.put(name, fixed)
+                managed = b""
+                if existing:
+                    self.command("sync", "--apply")
+                    installed = (self.root / name).read_bytes()
+                    self.assertTrue(installed.startswith(fixed.encode()))
+                    managed = installed[len(fixed.encode()):]
+                # Remove the handwritten closer, retaining any valid stamp.
+                (self.root / name).write_bytes(original.encode() + managed)
+                before = snapshot(self.root)
+                for args in (("doctor",), ("sync",), ("sync", "--apply")):
+                    result = subprocess.run([BIN, *args], cwd=self.root,
+                                            capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(f"{name}: close the handwritten Markdown code fence".encode(),
+                                  result.stderr)
+                    self.assertEqual(snapshot(self.root), before)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until("close the handwritten Markdown code fence")
+                    t.exit(2)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertNotIn(b"Preview:", t.output)
+                self.assertEqual(snapshot(self.root), before)
+
+                # Only the owner closes the root fence. Unclosed child fences
+                # in the sibling are valid and must not be rejected.
+                (self.root / name).write_bytes(fixed.encode() + managed)
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until("[y/N]")
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("yes\n")
+                    t.until("Applied 3 file change(s)")
+                    t.exit()
+                self.assertTrue((self.root / name).read_bytes().startswith(fixed.encode()))
+                self.assertTrue((self.root / other).read_bytes().startswith(sibling.encode()))
+                self.assert_rule_rendered()
+                self.command("doctor")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
