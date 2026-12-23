@@ -405,3 +405,133 @@ fn missing_inventory_can_be_restored_when_all_managed_skills_are_listed() {
     r.run(&["doctor"], 0);
     assert_eq!(snapshot(&r.0), expected);
 }
+
+#[test]
+fn stale_valid_inventory_cannot_hide_unlisted_managed_skills() {
+    const INDEX: &str = ".skillstencil/generated.tsv";
+    const COPIES: &[&str] = &[
+        ".agents/skills/review-patch/SKILL.md",
+        ".claude/skills/review-patch/SKILL.md",
+    ];
+    for catalog in ["# No skills enabled.\n", "keep-check\tCheck our release.\n"] {
+        for remaining in ["both", ".agents", ".claude"] {
+            let r = Repo::new();
+            r.run(&["init", "--apply"], 0);
+            if catalog.starts_with("keep-check") {
+                fs::write(
+                    r.0.join(".skillstencil/skills/keep-check.md"),
+                    "Check our release.\n",
+                )
+                .unwrap();
+            }
+            fs::write(r.0.join(CATALOG), catalog).unwrap();
+            r.run(&["sync", "--apply"], 0);
+            let previous_index = fs::read(r.0.join(INDEX)).unwrap();
+
+            // Generate a newer skill, then restore the older (valid) catalog
+            // and inventory together. Their agreement is not evidence that
+            // newer managed copies were removed from the checkout.
+            fs::write(
+                r.0.join(CATALOG),
+                format!("{catalog}review-patch\tReview a patch.\n"),
+            )
+            .unwrap();
+            r.run(&["sync", "--apply"], 0);
+            fs::write(r.0.join(CATALOG), catalog).unwrap();
+            fs::write(r.0.join(INDEX), &previous_index).unwrap();
+            for path in COPIES {
+                if remaining != "both" && !path.starts_with(remaining) {
+                    fs::remove_file(r.0.join(path)).unwrap();
+                }
+            }
+            let unrelated = r.0.join(".claude/skills/handwritten/SKILL.md");
+            fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+            fs::write(
+                unrelated,
+                b"\xff Example <!-- skillstencil:skill:v1 1234567890abcdef -->\n",
+            )
+            .unwrap();
+
+            let before = snapshot(&r.0);
+            for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                let msg = r.run(args, 2);
+                assert!(msg.contains("skill removed from allowlist"));
+                assert!(msg.contains("not recorded in the generated inventory"));
+                assert!(COPIES.iter().any(|path| msg.contains(*path)));
+                assert_eq!(snapshot(&r.0), before);
+            }
+
+            // Explicitly removing the managed copies resolves the conflict;
+            // the unlisted handmade skill and valid inventory stay intact.
+            for path in COPIES {
+                let target = r.0.join(path);
+                if target.exists() {
+                    fs::remove_file(target).unwrap();
+                }
+            }
+            let recovered = snapshot(&r.0);
+            r.run(&["doctor"], 0);
+            r.run(&["sync", "--apply"], 0);
+            assert_eq!(snapshot(&r.0), recovered);
+        }
+    }
+}
+
+#[test]
+fn managed_copy_scan_limit_fails_closed_even_with_valid_inventory() {
+    let r = Repo::new();
+    r.run(&["init", "--apply"], 0);
+    fs::write(r.0.join(CATALOG), "# No skills enabled.\n").unwrap();
+    r.run(&["sync", "--apply"], 0);
+    let skills = r.0.join(".agents/skills");
+    fs::create_dir_all(&skills).unwrap();
+    for i in 0..1024 {
+        fs::create_dir(skills.join(format!("manual-{i}"))).unwrap();
+    }
+    let before = snapshot(&r.0);
+    r.run(&["doctor"], 0);
+    r.run(&["sync", "--apply"], 0);
+    assert_eq!(snapshot(&r.0), before);
+    fs::create_dir(skills.join("manual-extra")).unwrap();
+    let before = snapshot(&r.0);
+    for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+        let msg = r.run(args, 2);
+        assert!(msg.contains("Too many project skill entries") && msg.contains("1,024"));
+        assert_eq!(snapshot(&r.0), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn valid_inventory_scan_does_not_follow_unlisted_skill_links() {
+    use std::os::unix::fs::{symlink, MetadataExt};
+
+    let outside = Repo::managed();
+    let actual = outside.0.join(".agents/skills/review-patch/SKILL.md");
+    let original = fs::read(&actual).unwrap();
+    let r = Repo::managed();
+    let skills = r.0.join(".agents/skills");
+    symlink(actual.parent().unwrap(), skills.join("linked-dir")).unwrap();
+
+    for name in ["linked-file", "hardlinked-file"] {
+        fs::create_dir(skills.join(name)).unwrap();
+    }
+    let linked = skills.join("linked-file/SKILL.md");
+    let hardlinked = skills.join("hardlinked-file/SKILL.md");
+    symlink(&actual, &linked).unwrap();
+    fs::hard_link(&actual, &hardlinked).unwrap();
+
+    for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+        r.run(args, 0);
+        assert_eq!(fs::read(&actual).unwrap(), original);
+        assert_eq!(fs::read_link(&linked).unwrap(), actual);
+        assert!(fs::symlink_metadata(skills.join("linked-dir"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::metadata(&hardlinked).unwrap().ino(),
+            fs::metadata(&actual).unwrap().ino()
+        );
+    }
+}
