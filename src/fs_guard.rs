@@ -184,12 +184,17 @@ pub fn write(root: &Path, rel: &str, old: Option<&str>, new: &str) -> Result<(),
     let result = (|| -> Result<(), String> {
         f.write_all(new.as_bytes()).map_err(|e| e.to_string())?;
         if old.is_some() {
-            f.set_permissions(
-                fs::metadata(&dest)
-                    .map_err(|e| e.to_string())?
-                    .permissions(),
-            )
-            .map_err(|e| e.to_string())?;
+            let permissions = fs::metadata(&dest)
+                .map_err(|e| e.to_string())?
+                .permissions();
+            // Windows cannot replace a read-only destination with rename,
+            // nor remove a read-only temporary file on failure. Leave our
+            // temp writable so cleanup succeeds; never clear user's attribute.
+            #[cfg(windows)]
+            if permissions.readonly() {
+                return Err("existing file is read-only; make it writable and retry".into());
+            }
+            f.set_permissions(permissions).map_err(|e| e.to_string())?;
         }
         f.sync_all().map_err(|e| e.to_string())?;
         drop(f);
