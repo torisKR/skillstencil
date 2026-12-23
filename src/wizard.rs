@@ -12,6 +12,7 @@ use std::{
 const EMPTY_CATALOG: &str = "# id<TAB>description; only explicitly listed skills are rendered.\n";
 const MAX_DRAFT_RULES: usize = 64;
 const MAX_DRAFT_BYTES: usize = 16 * 1024;
+const UNDO_MENU: &str = "Undo last draft: type u, Enter.\n";
 
 // Require a complete line. EOF (even after a partial "yes") is not consent.
 fn answer(input: &mut impl BufRead) -> Result<Option<String>, String> {
@@ -151,6 +152,17 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
         pending_additional = false;
         match review_rule(root, rules, plan, &mut input, &mut out)? {
             Review::Finished => return Ok(0),
+            Review::Undo => {
+                // The review menus only expose undo for multiple accepted
+                // entries. Rebuild from current project files on the next
+                // loop, never reuse an earlier approved/disclosed plan.
+                debug_assert!(rules.len() > 1);
+                rules.pop();
+                show(
+                    &mut out,
+                    format_args!("Last draft entry discarded. Nothing written.\n"),
+                )?;
+            }
             Review::Edit => {
                 let discarded = if rules.len() > 1 {
                     "Draft batch discarded."
@@ -216,6 +228,7 @@ enum Review {
     Finished,
     Edit,
     More(String),
+    Undo,
 }
 
 // Both the first preview and the file viewer must show the same frozen plan.
@@ -387,6 +400,7 @@ enum SummaryChoice {
     Reveal,
     ReviewedPages,
     More,
+    Undo,
     Edit,
     Cancel,
 }
@@ -475,20 +489,23 @@ fn paged_preview(
 // actual patch, even when the user has inspected selected files.
 fn summary_choice(
     changes: &[&Target],
+    can_undo: bool,
     input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<SummaryChoice, String> {
     let mut paging_available = true;
+    let undo = if can_undo { UNDO_MENU } else { "" };
     loop {
-        let (paging, options) = if paging_available {
-            ("Paged diffs: type p, then Enter.\n", "a/p/v/m/e/N")
-        } else {
-            ("", "a/v/m/e/N")
+        let (paging, options) = match (paging_available, can_undo) {
+            (true, true) => ("Paged diffs: type p, then Enter.\n", "a/p/v/m/u/e/N"),
+            (true, false) => ("Paged diffs: type p, then Enter.\n", "a/p/v/m/e/N"),
+            (false, true) => ("", "a/v/m/u/e/N"),
+            (false, false) => ("", "a/v/m/e/N"),
         };
         show(
             out,
             format_args!(
-                "\nAll diffs: type a, then Enter.\n{paging}View files: type v, then Enter.\nAdd rule: type m, then Enter.\nNew draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [{options}]: "
+                "\nAll diffs: type a, then Enter.\n{paging}View files: type v, then Enter.\nAdd rule: type m, then Enter.\n{undo}New draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [{options}]: "
             ),
         )?;
         let choice = answer(input)?.unwrap_or_default().to_ascii_lowercase();
@@ -505,6 +522,7 @@ fn summary_choice(
                 )?;
             }
             "m" | "more" => return Ok(SummaryChoice::More),
+            "u" | "undo" if can_undo => return Ok(SummaryChoice::Undo),
             "e" | "edit" => return Ok(SummaryChoice::Edit),
             "v" | "view" => {
                 if !view_files(changes, input, out)? {
@@ -575,16 +593,18 @@ fn view_files(
 
 fn write_choice(
     changes: &[&Target],
+    can_undo: bool,
     input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<Option<String>, String> {
     let count = changes.len();
     let files = if count == 1 { "file" } else { "files" };
+    let undo = if can_undo { UNDO_MENU } else { "" };
     loop {
         show(
             out,
             format_args!(
-                "\nView files: type v, then Enter.\nAdd rule: type m, then Enter.\nNew draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
+                "\nView files: type v, then Enter.\nAdd rule: type m, then Enter.\n{undo}New draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
             ),
         )?;
         let choice = answer(input)?;
@@ -645,7 +665,8 @@ fn review_rule(
         )?;
         return Ok(Review::Finished);
     }
-    if draft.len() > 1 {
+    let can_undo = draft.len() > 1;
+    if can_undo {
         show(
             &mut out,
             format_args!(
@@ -669,7 +690,8 @@ fn review_rule(
             format_args!("Large preview: summary only.\nCreate: {creates}  Update: {updates}\n"),
         )?;
         review_notes(root, &plan, &changes, &mut out)?;
-        match summary_choice(&changes, &mut input, &mut out)? {
+        match summary_choice(&changes, can_undo, &mut input, &mut out)? {
+            SummaryChoice::Undo => return Ok(Review::Undo),
             SummaryChoice::More => return Ok(Review::More(plan[0].new.clone())),
             SummaryChoice::Edit => return Ok(Review::Edit),
             SummaryChoice::Cancel => {
@@ -697,7 +719,10 @@ fn review_rule(
         }
     }
     review_notes(root, &plan, &changes, &mut out)?;
-    let choice = write_choice(&changes, &mut input, &mut out)?.unwrap_or_default();
+    let choice = write_choice(&changes, can_undo, &mut input, &mut out)?.unwrap_or_default();
+    if can_undo && (choice.eq_ignore_ascii_case("u") || choice.eq_ignore_ascii_case("undo")) {
+        return Ok(Review::Undo);
+    }
     if choice.eq_ignore_ascii_case("m") || choice.eq_ignore_ascii_case("more") {
         // Rebuilding and reviewing the whole plan also invalidates any
         // previous full or paged disclosure before a later write answer.
