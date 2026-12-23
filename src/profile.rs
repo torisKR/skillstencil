@@ -41,10 +41,12 @@ pub fn init(root: &Path) -> Result<Vec<Target>, String> {
     // A generated sample can also have a customized source. Never assume that
     // a file previously rendered for this ID still contained the starter text.
     if sample.old.is_none() {
-        if fs_guard::read(root, INDEX)?
-            .is_some_and(|text| text.lines().any(|id| id == "review-patch"))
-        {
-            return Err(restore(SAMPLE_BODY));
+        if let Some(index) = fs_guard::read(root, INDEX)? {
+            // A malformed inventory cannot prove that the sample was never
+            // rendered. Refuse to substitute starter text until it is restored.
+            if inventory_ids(&index)?.iter().any(|id| id == "review-patch") {
+                return Err(restore(SAMPLE_BODY));
+            }
         }
         for adapter in ADAPTERS {
             let path = format!("{}/review-patch/SKILL.md", adapter.skills);
@@ -203,6 +205,25 @@ fn id_ok(s: &str) -> bool {
     validate_id(s).is_ok()
 }
 
+fn inventory_ids(text: &str) -> Result<Vec<String>, String> {
+    let restore_inventory = |reason: &str| {
+        format!("{reason}: {INDEX}. Restore the original inventory from version control or a backup before retrying; no files changed.")
+    };
+    let normalized = text.replace("\r\n", "\n");
+    let previous = normalized
+        .strip_prefix(INDEX_HEADER)
+        .ok_or_else(|| restore_inventory("unrecognized inventory"))?;
+    let mut seen = BTreeSet::new();
+    let mut ids = Vec::new();
+    for id in previous.lines() {
+        if !id_ok(id) || !seen.insert(id) || seen.len() > 64 {
+            return Err(restore_inventory("invalid generated inventory"));
+        }
+        ids.push(id.to_owned());
+    }
+    Ok(ids)
+}
+
 fn source(root: &Path, path: &str) -> Result<String, String> {
     let s = fs_guard::read(root, path)?
         .ok_or_else(|| format!("{path}: listed in {MANIFEST}, but its skill body is missing. For a new skill, create that file; otherwise restore its original content before syncing."))?
@@ -346,16 +367,8 @@ pub(crate) fn sync_sources(root: &Path, body: &str, manifest: &str) -> Result<Ve
     let entries = load(manifest)?;
     let old_index = fs_guard::read(root, INDEX)?;
     if let Some(ref old) = old_index {
-        let normalized = old.replace("\r\n", "\n");
-        let previous = normalized
-            .strip_prefix(INDEX_HEADER)
-            .ok_or("unrecognized inventory: .skillstencil/generated.tsv")?;
-        let mut seen = BTreeSet::new();
-        for id in previous.lines() {
-            if !id_ok(id) || !seen.insert(id) || seen.len() > 64 {
-                return Err("invalid generated inventory".into());
-            }
-            if !entries.contains_key(id) {
+        for id in inventory_ids(old)? {
+            if !entries.contains_key(&id) {
                 for adapter in ADAPTERS {
                     let path = format!("{}/{id}/SKILL.md", adapter.skills);
                     if fs_guard::read(root, &path)?.is_some() {
