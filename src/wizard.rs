@@ -1,4 +1,4 @@
-//! The no-argument terminal path: collect one rule, show the actual patch, confirm once.
+//! The no-argument terminal path: collect rules, show the actual patch, confirm once.
 use crate::{
     diff, doctor, fs_guard,
     markdown::{has_rule, rule_body},
@@ -10,6 +10,8 @@ use std::{
 };
 
 const EMPTY_CATALOG: &str = "# id<TAB>description; only explicitly listed skills are rendered.\n";
+const MAX_DRAFT_RULES: usize = 64;
+const MAX_DRAFT_BYTES: usize = 16 * 1024;
 
 // Require a complete line. EOF (even after a partial "yes") is not consent.
 fn answer(input: &mut impl BufRead) -> Result<Option<String>, String> {
@@ -35,22 +37,13 @@ fn answer(input: &mut impl BufRead) -> Result<Option<String>, String> {
     Ok(Some(text.trim().to_owned()))
 }
 
-fn build(root: &Path, rule: &str) -> Result<Vec<Target>, String> {
-    onboarding::check_root(root)?;
-    let (old_rules, old_catalog) = profile::read_sources(root)?.unzip();
-    if old_rules.is_none() && rule.is_empty() {
-        return Err("no shared rules yet; enter a rule to start".into());
-    }
-    if let Some(old) = &old_rules {
-        profile::validate_source(profile::RULES, &old.replace("\r\n", "\n"))?;
-    }
-    let mut new_rules = old_rules
-        .clone()
-        .unwrap_or_else(|| "# Project rules\n".into());
+// Run both the first and every additional draft through exactly the same
+// append/deduplication rules against the evolving canonical source.
+fn append_rule(new_rules: &mut String, rule: &str) -> Result<(), String> {
     if !rule.is_empty() {
         render::validate_prose(rule)?;
         let body = rule_body(rule);
-        if !has_rule(&new_rules, rule, body)? {
+        if !has_rule(new_rules, rule, body)? {
             if body != rule {
                 render::validate_prose(body)?;
             }
@@ -67,6 +60,34 @@ fn build(root: &Path, rule: &str) -> Result<Vec<Target>, String> {
             new_rules.push_str(body);
             new_rules.push_str(nl);
         }
+    }
+    Ok(())
+}
+
+fn can_add(draft: &[String], additional: &str) -> bool {
+    draft.len() < MAX_DRAFT_RULES
+        && draft
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(additional.len())
+            <= MAX_DRAFT_BYTES
+}
+
+fn build(root: &Path, draft: &[String]) -> Result<Vec<Target>, String> {
+    onboarding::check_root(root)?;
+    let (old_rules, old_catalog) = profile::read_sources(root)?.unzip();
+    if old_rules.is_none() && draft.is_empty() {
+        return Err("no shared rules yet; enter a rule to start".into());
+    }
+    if let Some(old) = &old_rules {
+        profile::validate_source(profile::RULES, &old.replace("\r\n", "\n"))?;
+    }
+    let mut new_rules = old_rules
+        .clone()
+        .unwrap_or_else(|| "# Project rules\n".into());
+    for rule in draft {
+        append_rule(&mut new_rules, rule)?;
     }
     let catalog = old_catalog.as_deref().unwrap_or(EMPTY_CATALOG).to_string();
     let outputs = profile::sync_sources(
@@ -105,17 +126,85 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
     )?;
     let existing = profile::read_sources(root)?.is_some();
     show(&mut out, format_args!("Rules are saved as project files. Do not paste credentials.\nWhat should both agents do? Example: List the tests you ran.\nRule (one line; Enter to {}): ", if existing { "keep current rules" } else { "cancel" }))?;
-    let mut draft = answer(&mut input)?.filter(|s| existing || !s.is_empty());
-    while let Some(rule) = draft {
-        match review_rule(root, &rule, &mut input, &mut out)? {
-            Review::Finished => return Ok(0),
-            Review::Edit => {
+    let first = answer(&mut input)?.filter(|s| existing || !s.is_empty());
+    let mut draft = first.map(|s| if s.is_empty() { Vec::new() } else { vec![s] });
+    let mut pending_additional = false;
+    while let Some(rules) = &mut draft {
+        // Build each new review once. A valid source addition can still
+        // exceed a destination's output limit or fail other plan checks.
+        let plan = match build(root, rules) {
+            Ok(plan) => plan,
+            Err(error) if pending_additional => {
+                rules.pop();
+                // Keep the prior draft only if it still produces a valid
+                // plan from the CURRENT project. Never reuse the old plan
+                // or hide a changed project that also invalidates it.
+                let prior = build(root, rules)?;
                 show(
                     &mut out,
-                    format_args!("Draft discarded. Nothing written.\nReplacement rule (one line; Enter to cancel): "),
+                    format_args!("Additional rule not added: {error}\nPrevious draft retained. Nothing written.\n"),
                 )?;
-                // A blank replacement cancels, even if the project has pending sync changes.
-                draft = answer(&mut input)?.filter(|s| !s.is_empty());
+                prior
+            }
+            Err(error) => return Err(error),
+        };
+        pending_additional = false;
+        match review_rule(root, rules, plan, &mut input, &mut out)? {
+            Review::Finished => return Ok(0),
+            Review::Edit => {
+                let discarded = if rules.len() > 1 {
+                    "Draft batch discarded."
+                } else {
+                    "Draft discarded."
+                };
+                show(
+                    &mut out,
+                    format_args!("{discarded} Nothing written.\nReplacement rule (one line; Enter to cancel): "),
+                )?;
+                // A replacement discards the entire draft, not just its
+                // last item. Blank still cancels the whole pending sync.
+                draft = answer(&mut input)?
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s]);
+            }
+            Review::More(mut proposed_source) => {
+                show(
+                    &mut out,
+                    format_args!("Additional rule (one line; Enter to keep draft): "),
+                )?;
+                let Some(additional) = answer(&mut input)? else {
+                    break;
+                };
+                if additional.is_empty() {
+                    show(
+                        &mut out,
+                        format_args!("Draft unchanged. Nothing written.\n"),
+                    )?;
+                    continue;
+                }
+                // Consume a complete additional rule even at the limit;
+                // it must never be mistaken for a write answer.
+                if !can_add(rules, &additional) {
+                    show(
+                        &mut out,
+                        format_args!("Draft limit reached (64 rules or 16 KiB of input). Review the current draft or replace it with e. Nothing written.\n"),
+                    )?;
+                    continue;
+                }
+                // Validate the additional item against the last proposed
+                // source so a bad item does not discard a good draft.
+                // The next preview still builds from current project files.
+                if let Err(error) = append_rule(&mut proposed_source, &additional).and_then(|()| {
+                    profile::validate_source(profile::RULES, &proposed_source.replace("\r\n", "\n"))
+                }) {
+                    show(
+                        &mut out,
+                        format_args!("Additional rule not added: {error}\nPrevious draft retained. Nothing written.\n"),
+                    )?;
+                    continue;
+                }
+                rules.push(additional);
+                pending_additional = true;
             }
         }
     }
@@ -126,6 +215,7 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
 enum Review {
     Finished,
     Edit,
+    More(String),
 }
 
 // Both the first preview and the file viewer must show the same frozen plan.
@@ -296,6 +386,7 @@ fn capture_pages(changes: &[&Target]) -> Result<Option<(String, Vec<usize>)>, St
 enum SummaryChoice {
     Reveal,
     ReviewedPages,
+    More,
     Edit,
     Cancel,
 }
@@ -390,14 +481,14 @@ fn summary_choice(
     let mut paging_available = true;
     loop {
         let (paging, options) = if paging_available {
-            ("Paged diffs: type p, then Enter.\n", "a/p/v/e/N")
+            ("Paged diffs: type p, then Enter.\n", "a/p/v/m/e/N")
         } else {
-            ("", "a/v/e/N")
+            ("", "a/v/m/e/N")
         };
         show(
             out,
             format_args!(
-                "\nAll diffs: type a, then Enter.\n{paging}View files: type v, then Enter.\nNew draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [{options}]: "
+                "\nAll diffs: type a, then Enter.\n{paging}View files: type v, then Enter.\nAdd rule: type m, then Enter.\nNew draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [{options}]: "
             ),
         )?;
         let choice = answer(input)?.unwrap_or_default().to_ascii_lowercase();
@@ -413,6 +504,7 @@ fn summary_choice(
                     format_args!("Paged preview unavailable within its memory and page limits. Use a for all diffs, or v to inspect files.\n"),
                 )?;
             }
+            "m" | "more" => return Ok(SummaryChoice::More),
             "e" | "edit" => return Ok(SummaryChoice::Edit),
             "v" | "view" => {
                 if !view_files(changes, input, out)? {
@@ -492,7 +584,7 @@ fn write_choice(
         show(
             out,
             format_args!(
-                "\nView files: type v, then Enter.\nNew draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
+                "\nView files: type v, then Enter.\nAdd rule: type m, then Enter.\nNew draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
             ),
         )?;
         let choice = answer(input)?;
@@ -535,11 +627,11 @@ fn review_notes(
 
 fn review_rule(
     root: &Path,
-    rule: &str,
+    draft: &[String],
+    plan: Vec<Target>,
     mut input: impl BufRead,
     mut out: impl Write,
 ) -> Result<Review, String> {
-    let plan = build(root, rule)?;
     let changes: Vec<_> = plan
         .iter()
         .filter(|t| t.old.as_ref() != Some(&t.new))
@@ -552,6 +644,15 @@ fn review_rule(
             format_args!("Already up to date. Nothing written.\n"),
         )?;
         return Ok(Review::Finished);
+    }
+    if draft.len() > 1 {
+        show(
+            &mut out,
+            format_args!(
+                "Draft entries: {}. Repeated/saved rules are not added twice.\n",
+                draft.len()
+            ),
+        )?;
     }
     show(
         &mut out,
@@ -569,6 +670,7 @@ fn review_rule(
         )?;
         review_notes(root, &plan, &changes, &mut out)?;
         match summary_choice(&changes, &mut input, &mut out)? {
+            SummaryChoice::More => return Ok(Review::More(plan[0].new.clone())),
             SummaryChoice::Edit => return Ok(Review::Edit),
             SummaryChoice::Cancel => {
                 show(&mut out, format_args!("Cancelled. Nothing written.\n"))?;
@@ -596,6 +698,11 @@ fn review_rule(
     }
     review_notes(root, &plan, &changes, &mut out)?;
     let choice = write_choice(&changes, &mut input, &mut out)?.unwrap_or_default();
+    if choice.eq_ignore_ascii_case("m") || choice.eq_ignore_ascii_case("more") {
+        // Rebuilding and reviewing the whole plan also invalidates any
+        // previous full or paged disclosure before a later write answer.
+        return Ok(Review::More(plan[0].new.clone()));
+    }
     if choice.eq_ignore_ascii_case("e") || choice.eq_ignore_ascii_case("edit") {
         return Ok(Review::Edit);
     }
@@ -604,7 +711,7 @@ fn review_rule(
         return Ok(Review::Finished);
     }
     // Recheck all inputs, sidecars and destinations, not just the next file to write.
-    if build(root, rule)? != plan {
+    if build(root, draft)? != plan {
         return Err(
             "project changed since preview; run skillstencil again. Nothing written".into(),
         );
@@ -626,11 +733,41 @@ fn review_rule(
 #[cfg(test)]
 mod tests {
     use super::{
-        answer, capture_pages, has_rule, large_preview, page_ends, rule_body, show_change,
-        PageCapture, LARGE_DIFF_BYTES, PAGE_BYTES, PAGE_CAPTURE_BYTES, PAGE_COUNT, PAGE_LINES,
+        answer, append_rule, can_add, capture_pages, has_rule, large_preview, page_ends, rule_body,
+        show_change, PageCapture, LARGE_DIFF_BYTES, MAX_DRAFT_BYTES, MAX_DRAFT_RULES, PAGE_BYTES,
+        PAGE_CAPTURE_BYTES, PAGE_COUNT, PAGE_LINES,
     };
     use crate::Target;
     use std::io::Write;
+
+    #[test]
+    fn draft_budget_counts_raw_entries_and_utf8_bytes() {
+        let full = vec!["x".to_owned(); MAX_DRAFT_RULES];
+        assert!(!can_add(&full, "y"));
+        assert!(can_add(&full[..MAX_DRAFT_RULES - 1], "y"));
+        let near = vec!["한".repeat((MAX_DRAFT_BYTES - 1) / 3)];
+        assert_eq!(near[0].len(), MAX_DRAFT_BYTES - 1);
+        assert!(can_add(&near, "y"));
+        assert!(!can_add(&near, "한"));
+    }
+
+    #[test]
+    fn sequential_rule_appends_reuse_deduplication_and_eol() {
+        let mut source = "\u{feff}# Notes\r\n- Existing.".to_string();
+        for rule in [
+            "- Existing.",
+            "한글 규칙.",
+            "* 한글 규칙.",
+            "Last.",
+            "last.",
+        ] {
+            append_rule(&mut source, rule).unwrap();
+        }
+        assert_eq!(
+            source,
+            "\u{feff}# Notes\r\n- Existing.\r\n- 한글 규칙.\r\n- Last.\r\n- last.\r\n"
+        );
+    }
 
     #[test]
     fn large_preview_limits_are_inclusive_and_measure_actual_diff_bytes() {
