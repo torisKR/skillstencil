@@ -71,7 +71,41 @@ struct Target {
     new: String,
 }
 
-fn diff(out: &mut impl Write, old: &str, new: &str) -> io::Result<()> {
+// A short local lookahead handles common inserted/deleted lines without
+// a quadratic full-file diff. Only exact full-line equality is an anchor.
+// Repeated anchors are allowed: the result is deterministic, not minimal.
+const DIFF_LOOKAHEAD: usize = 32;
+const DIFF_ANCHOR_LINES: usize = 2;
+
+fn diff_step(old: &[&str], new: &[&str]) -> (usize, usize) {
+    // Prefer a same-position replacement if both sides immediately regain
+    // an exact two-line alignment. Repeated text can otherwise tempt the
+    // lookahead into a needless insertion/deletion pair.
+    if let Some(aligned) = old.get(1..1 + DIFF_ANCHOR_LINES) {
+        if new.get(1..1 + DIFF_ANCHOR_LINES) == Some(aligned) {
+            return (1, 1);
+        }
+    }
+    if let (Some(left), Some(right)) = (old.get(..DIFF_ANCHOR_LINES), new.get(..DIFF_ANCHOR_LINES))
+    {
+        for offset in 1..=DIFF_LOOKAHEAD {
+            if new.get(offset..offset + DIFF_ANCHOR_LINES) == Some(left) {
+                return (0, offset); // Short insertion, then an exact equal run.
+            }
+            if old.get(offset..offset + DIFF_ANCHOR_LINES) == Some(right) {
+                return (offset, 0); // Short deletion.
+            }
+        }
+    }
+    // No bounded anchor: advance as the original aligned-line diff did.
+    (1, 1)
+}
+
+fn diff_hunks(
+    old: &str,
+    new: &str,
+    mut hunk: impl FnMut(usize, &[&str], &[&str]) -> io::Result<()>,
+) -> io::Result<()> {
     // Preserve final-newline changes rather than comparing str::lines() alone.
     let a: Vec<_> = old.split_inclusive('\n').collect();
     let b: Vec<_> = new.split_inclusive('\n').collect();
@@ -84,21 +118,36 @@ fn diff(out: &mut impl Write, old: &str, new: &str) -> io::Result<()> {
         .count();
     let a = &a[p..a.len() - s];
     let b = &b[p..b.len() - s];
-    // A changed marker and an appended rule bracket the unchanged rule body.
-    // Split at aligned equal lines without a quadratic full-file diff.
-    let mut start = 0;
-    for (i, (left, right)) in a.iter().zip(b).enumerate() {
-        if left == right {
-            if start < i {
-                diff_hunk(out, p + start + 1, &a[start..i], &b[start..i])?;
+
+    let (mut i, mut j) = (0, 0);
+    let (mut start_i, mut start_j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] == b[j] {
+            if start_i != i || start_j != j {
+                hunk(p + start_i + 1, &a[start_i..i], &b[start_j..j])?;
             }
-            start = i + 1;
+            i += 1;
+            j += 1;
+            start_i = i;
+            start_j = j;
+        } else {
+            // Skipped lines remain in the pending hunk. Only the equality
+            // branch can omit a line from its old/new ranges.
+            let (advance_i, advance_j) = diff_step(&a[i..], &b[j..]);
+            i += advance_i;
+            j += advance_j;
         }
     }
-    if start < a.len() || start < b.len() {
-        diff_hunk(out, p + start + 1, &a[start..], &b[start..])?;
+    if start_i < a.len() || start_j < b.len() {
+        hunk(p + start_i + 1, &a[start_i..], &b[start_j..])?;
     }
     Ok(())
+}
+
+fn diff(out: &mut impl Write, old: &str, new: &str) -> io::Result<()> {
+    diff_hunks(old, new, |line, removed, added| {
+        diff_hunk(out, line, removed, added)
+    })
 }
 
 fn diff_hunk(out: &mut impl Write, line: usize, old: &[&str], new: &[&str]) -> io::Result<()> {
@@ -280,7 +329,141 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod diff_tests {
-    use super::diff;
+    use super::{diff, diff_hunks, DIFF_LOOKAHEAD};
+    use std::io::{self, Write};
+
+    #[test]
+    fn shifted_lines_are_not_repeated_in_the_review() {
+        for (old, new, expected) in [
+            (
+                "Top\nA\nB\nC\nOld stamp\n",
+                "Top\nAdded\nA\nB\nC\nNew stamp\n",
+                "  @@ from line 2 @@\n+Added\n  @@ from line 5 @@\n-Old stamp\n+New stamp\n",
+            ),
+            (
+                "Top\nRemoved\nA\nB\nC\nOld stamp\n",
+                "Top\nA\nB\nC\nNew stamp\n",
+                "  @@ from line 2 @@\n-Removed\n  @@ from line 6 @@\n-Old stamp\n+New stamp\n",
+            ),
+            ("A\n", "A\nAdded\n", "  @@ from line 2 @@\n+Added\n"),
+            ("", "New\n", "  @@ from line 1 @@\n+New\n"),
+        ] {
+            let mut out = Vec::new();
+            diff(&mut out, old, new).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn repeated_anchor_does_not_displace_an_immediate_aligned_replacement() {
+        let mut out = Vec::new();
+        diff(
+            &mut out,
+            "Top\nOld\nRepeat\nOld\nRepeat\nOld stamp\n",
+            "Top\nNew\nRepeat\nOld\nRepeat\nNew stamp\n",
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "  @@ from line 2 @@\n-Old\n+New\n  @@ from line 6 @@\n-Old stamp\n+New stamp\n"
+        );
+    }
+
+    // Independently reconstruct the new text from original-coordinate hunks
+    // and the old text. This tests exact bytes, not just displayed line text.
+    fn assert_reconstructs(old: &str, new: &str) {
+        let old_lines: Vec<_> = old.split_inclusive('\n').collect();
+        let mut cursor = 0;
+        let mut rebuilt = String::new();
+        diff_hunks(old, new, |line, removed, added| {
+            let start = line - 1;
+            assert!(start >= cursor && start + removed.len() <= old_lines.len());
+            assert_eq!(removed, &old_lines[start..start + removed.len()]);
+            for equal in &old_lines[cursor..start] {
+                rebuilt.push_str(equal);
+            }
+            for changed in added {
+                rebuilt.push_str(changed);
+            }
+            cursor = start + removed.len();
+            Ok(())
+        })
+        .unwrap();
+        for equal in &old_lines[cursor..] {
+            rebuilt.push_str(equal);
+        }
+        assert_eq!(rebuilt, new);
+    }
+
+    #[test]
+    fn bounded_diff_hunks_reconstruct_random_and_repeated_lines() {
+        fn next(seed: &mut u64) -> usize {
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (*seed >> 32) as usize
+        }
+        fn text(seed: &mut u64) -> String {
+            let lines = ["", "a", "b", "same", "한글", "🙂", "same"];
+            let count = next(seed) % 45;
+            let mut output = String::new();
+            for index in 0..count {
+                output.push_str(lines[next(seed) % lines.len()]);
+                if index + 1 != count || next(seed) % 3 != 0 {
+                    output.push_str(if next(seed) % 2 == 0 { "\n" } else { "\r\n" });
+                }
+            }
+            output
+        }
+        let mut seed = 23;
+        for _ in 0..1600 {
+            let old = text(&mut seed);
+            let new = text(&mut seed);
+            assert_reconstructs(&old, &new);
+        }
+
+        let anchors = "one\ntwo\nthree\none\ntwo\nthree\n";
+        for n in [1, DIFF_LOOKAHEAD, DIFF_LOOKAHEAD + 1] {
+            let shifted = format!("{}{}stamp new\n", "inserted\n".repeat(n), anchors);
+            let normal = format!("{anchors}stamp old\n");
+            assert_reconstructs(&normal, &shifted);
+            assert_reconstructs(&shifted, &normal);
+        }
+        // Maximum-sized ordinary files, no anchors in one pair; repeated
+        // anchors and changed final line in another.
+        let old = "a\n".repeat(128 * 1024);
+        let new = "b\n".repeat(128 * 1024);
+        assert_reconstructs(&old, &new);
+        let repeated = "same\r\n".repeat(40000);
+        assert_reconstructs(
+            &format!("old start\n{repeated}old end"),
+            &format!("insert\nold start\n{repeated}new end\n"),
+        );
+    }
+
+    #[test]
+    fn bounded_diff_propagates_output_failure() {
+        struct Limited(usize);
+        impl Write for Limited {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "fixture"));
+                }
+                let len = bytes.len().min(self.0);
+                self.0 -= len;
+                Ok(len)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let error = diff(
+            &mut Limited(30),
+            "Top\nA\nB\nC\nOld stamp\n",
+            "Top\nAdded\nA\nB\nC\nNew stamp\n",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
 
     #[test]
     fn separated_edits_keep_old_line_numbers_and_final_newline_annotations() {
