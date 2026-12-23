@@ -96,6 +96,29 @@ class MarkdownRender(unittest.TestCase):
         for tag in ("pre", "script", "style", "textarea"):
             self.assertEqual(rendered_rule_count(f"<{tag}><ul><li>{RULE}</li></ul></{tag}>"), 0)
 
+    def test_existing_root_rule_after_numbered_prose_is_not_duplicated(self):
+        for prefix in (
+            "Intro prose.\n2. Not a list.\n   - ",
+            "Intro prose.\n2. Not a list.\n\n   - ",
+            "Intro prose.\n2) Not a list.\n   * ",
+            "# Project rules\nIntro prose.\n2. Not a list.\n   - ",
+            "# Project rules\n- Existing rule.\n\nIntro prose.\n2. Not a list.\n   - ",
+        ):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as sub:
+                self.root = Path(sub).resolve()
+                self.put(".skillstencil/rules.md", prefix + RULE + "\n")
+                self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                self.command("sync", "--apply")
+                self.assert_rule_rendered()
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until("Already up to date. Nothing written.")
+                    t.exit()
+                self.assertEqual(snapshot(self.root), before)
+                self.assert_rule_rendered()
+
     def test_accepted_wizard_rule_is_rendered_in_each_target(self):
         for label, source in (
             ("plain", "# Team\n- Existing rule.\n"),
