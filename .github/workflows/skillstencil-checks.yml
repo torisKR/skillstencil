@@ -31,3 +31,13 @@ jobs:
       - name: Test terminal interactions
         if: runner.os != 'Windows'
         run: python3 tests/wizard_pty.py target/release/skillstencil
+      - name: Test rendered Markdown
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v pandoc >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pandoc
+          fi
+          pandoc --version
+          python3 tests/markdown_render.py target/release/skillstencil
