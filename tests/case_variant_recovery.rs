@@ -5,6 +5,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -13,18 +14,25 @@ const CATALOG: &str = ".skillstencil/skills.tsv";
 const INDEX: &str = ".skillstencil/generated.tsv";
 const INDEX_HEADER: &str = "# SkillStencil inventory v1; managed, one emitted name per line.\n";
 
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
 struct Workspace(PathBuf);
 
 impl Workspace {
-    fn synced() -> Self {
-        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    fn blank_at(stamp: u128) -> Self {
         let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "skillstencil-case-recovery-{}-{}",
+            "skillstencil-case-recovery-{}-{}-{}",
             std::process::id(),
-            stamp.as_nanos()
+            stamp,
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
-        let fixture = Self(path);
+        Self(path)
+    }
+
+    fn synced() -> Self {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let fixture = Self::blank_at(stamp.as_nanos());
         for args in [&["init", "--apply"][..], &["sync", "--apply"], &["doctor"]] {
             let out = run(&fixture.0, args);
             assert!(out.status.success(), "{args:?}: {out:?}");
@@ -123,6 +131,32 @@ fn assert_conflict_without_write(root: &Path, expected_actual_path: Option<&str>
         }
         assert_eq!(snapshot(root), before, "{args:?} wrote a file");
     }
+}
+
+#[test]
+fn simultaneous_fixtures_with_same_stamp_are_isolated() {
+    // On a coarse clock, separate tests in the same process can sample
+    // exactly the same timestamp. Keep both fixtures alive to exercise that.
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let first = Workspace::blank_at(stamp);
+    fs::write(first.0.join("sentinel"), b"first").unwrap();
+    let second = Workspace::blank_at(stamp);
+    assert_ne!(first.0, second.0);
+    fs::write(second.0.join("sentinel"), b"second").unwrap();
+    assert_eq!(fs::read(first.0.join("sentinel")).unwrap(), b"first");
+    assert_eq!(fs::read(second.0.join("sentinel")).unwrap(), b"second");
+
+    let second_path = second.0.clone();
+    drop(second);
+    assert!(!second_path.exists());
+    assert_eq!(fs::read(first.0.join("sentinel")).unwrap(), b"first");
+
+    let first_path = first.0.clone();
+    drop(first);
+    assert!(!first_path.exists());
 }
 
 #[test]
