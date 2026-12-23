@@ -1,6 +1,7 @@
 mod adapters;
 mod doctor;
 mod fs_guard;
+mod markdown;
 mod onboarding;
 mod profile;
 mod render;

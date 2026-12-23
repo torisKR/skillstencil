@@ -646,6 +646,33 @@ class Wizard(unittest.TestCase):
                     self.assertIn(expected, (self.root / rel).read_bytes())
                 self.command("doctor")
 
+    def test_unclosed_handwritten_destination_fence_blocks_wizard_then_recovers(self):
+        name = "CLAUDE.md"
+        original = "\ufeff# Scratch\r\n\r\n  ~~~~text\r\nPrivate example.\r\n  ~~~\r\n"
+        self.put(name, original)
+        before = snapshot(self.root)
+        rule = "Record the device you tested."
+        with Terminal(self.root) as t:
+            self.start(t, rule)
+            t.until("Nothing written.")
+            self.assertIn(b"CLAUDE.md: close the handwritten Markdown code fence opened at line 3", t.output)
+            self.assertNotIn(b"Preview:", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertNotIn(b"Private example.", t.output)
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), before)
+        fixed = original + "~~~~\r\n"
+        self.put(name, fixed)
+        before = snapshot(self.root)
+        with Terminal(self.root) as t:
+            self.preview(t, rule)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("y\n")
+            t.until("Applied 5 file change(s)")
+            t.exit()
+        self.assertTrue((self.root / name).read_bytes().startswith(fixed.encode()))
+        self.command("doctor")
+
     def test_unclosed_code_example_cannot_hide_a_new_rule(self):
         self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
         for indent in range(4):

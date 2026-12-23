@@ -314,6 +314,131 @@ fn outputs_are_idempotent_rules_and_valid_skill_frontmatter() {
 }
 
 #[test]
+fn unclosed_handwritten_fence_prevents_install_and_refresh() {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        for (nl, bom, fence, short) in [
+            ("\n", "", "````md", "```"),
+            ("\r\n", "\u{feff}", "  ~~~~sh", " ~~~"),
+        ] {
+            let r = Repo::new();
+            let other = if name == "AGENTS.md" {
+                "CLAUDE.md"
+            } else {
+                "AGENTS.md"
+            };
+            let old = format!("{bom}# Scratch{nl}{nl}{fence}{nl}Private example{nl}{short}{nl}");
+            r.put(SOURCE, "- Verify current rule.\n");
+            r.put(LIST, "# No skills.\n");
+            r.put(name, &old);
+            for (cmd, apply) in [("doctor", false), ("sync", false), ("sync", true)] {
+                let failure = r.cli(cmd, apply, 2);
+                let error = String::from_utf8_lossy(&failure.stderr);
+                assert!(
+                    error.contains(name)
+                        && error.contains("close the handwritten Markdown code fence"),
+                    "{error}"
+                );
+                assert_eq!(r.get(name), old);
+                assert_eq!(r.get(SOURCE), "- Verify current rule.\n");
+                assert!(!r.exists(other));
+                assert!(!r.exists(".skillstencil/generated.tsv"));
+            }
+            let closing = if fence.contains('`') { "````" } else { "~~~~" };
+            let fixed = format!("{old}{closing}{nl}");
+            r.put(name, &fixed);
+            r.cli("sync", true, 0);
+            let installed = r.get(name);
+            assert!(installed.starts_with(&fixed), "{installed:?}");
+            let managed = installed.strip_prefix(&fixed).unwrap();
+            let misplaced = format!("{old}{managed}{closing}{nl}");
+            r.put(name, &misplaced);
+            let sibling = r.get(other);
+            let inventory = r.get(".skillstencil/generated.tsv");
+            r.put(SOURCE, "- Verify changed rule.\n");
+            for (cmd, apply) in [("doctor", false), ("sync", false), ("sync", true)] {
+                let failure = r.cli(cmd, apply, 2);
+                assert!(String::from_utf8_lossy(&failure.stderr)
+                    .contains("close the handwritten Markdown code fence"));
+                assert_eq!(r.get(name), misplaced);
+                assert_eq!(r.get(other), sibling);
+                assert_eq!(r.get(".skillstencil/generated.tsv"), inventory);
+                assert_eq!(r.get(SOURCE), "- Verify changed rule.\n");
+            }
+            r.put(name, &installed);
+            r.cli("sync", true, 0);
+            assert!(r.get(name).starts_with(&fixed));
+            assert!(r.get(name).contains("Verify changed rule."));
+            r.cli("doctor", false, 0);
+        }
+    }
+}
+
+#[test]
+fn fence_after_noninterrupting_marker_is_still_a_root_fence() {
+    for marker in ["2. Not a list.", "1.", "2.", "*", "+", "-"] {
+        let r = Repo::new();
+        let old = format!("Paragraph.\n{marker}\n   ~~~text\nexample\n");
+        r.put("AGENTS.md", &old);
+        r.put(SOURCE, "- New rule.\n");
+        r.put(LIST, "# No skills.\n");
+        let failure = r.cli("sync", true, 2);
+        assert!(String::from_utf8_lossy(&failure.stderr)
+            .contains("close the handwritten Markdown code fence opened at line 3"));
+        assert_eq!(r.get("AGENTS.md"), old);
+        assert!(!r.exists("CLAUDE.md"));
+        assert!(!r.exists(".skillstencil/generated.tsv"));
+    }
+}
+
+#[test]
+fn non_setext_lines_do_not_make_ordered_prose_a_list_before_root_fence() {
+    for prefix in ["Title\n\n===\n", "Title\n== =\n", "Title\n    ===\n"] {
+        let r = Repo::new();
+        let old = format!("{prefix}2. Not a list.\n   ~~~text\nexample\n");
+        r.put("AGENTS.md", &old);
+        r.put(SOURCE, "- New rule.\n");
+        r.put(LIST, "# No skills.\n");
+        let failure = r.cli("sync", true, 2);
+        assert!(String::from_utf8_lossy(&failure.stderr)
+            .contains("close the handwritten Markdown code fence"));
+        assert_eq!(r.get("AGENTS.md"), old);
+        assert!(!r.exists("CLAUDE.md"));
+        assert!(!r.exists(".skillstencil/generated.tsv"));
+    }
+}
+
+#[test]
+fn literal_and_balanced_fences_in_handwritten_prefix_do_not_block_sync() {
+    for prefix in [
+        "# Examples\n\n```md\n- demo\n````\n",
+        "# Editor notes\n<!-- example:\n```md\n-->\n",
+        "    ```md\n    - literal indented sample\n",
+        "- Item\n  ```md\n  - literal child\n",
+        "Paragraph.\n1. Item\n   ~~~text\n   literal child\n",
+        "Title\n===\n*\n  ```md\n  Child\n",
+        "Title\n===\n2. Item\n   ```md\n   Child\n",
+        "Title\n  = \t\n2. Item\n   ~~~text\n   Child\n",
+        "Title\n--\n+\n  ~~~text\n  Child\n",
+        "> ```md\n> literal quote\n",
+        "# Invalid info string\n```example`\n",
+        "\u{feff}# Examples\r\n\r\n   ~~~~text\r\n   ~~~~~\r\n",
+    ] {
+        let r = Repo::new();
+        r.put(SOURCE, "- New rule.\n");
+        r.put(LIST, "# No skills.\n");
+        r.put("AGENTS.md", prefix);
+        r.put("CLAUDE.md", prefix);
+        r.cli("sync", true, 0);
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let text = r.get(name);
+            assert!(text.starts_with(prefix), "{prefix:?}: {text:?}");
+            assert!(text.contains("New rule."));
+        }
+        r.cli("doctor", false, 0);
+    }
+}
+
+#[test]
 fn handwritten_prose_survives_first_and_later_sync() {
     let r = Repo::init();
     let pre = "팀 합의: keep the owner's wording";
