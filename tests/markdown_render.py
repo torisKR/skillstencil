@@ -16,6 +16,17 @@ RULE = "Record the smallest reproducible case."
 FORMATS = ("commonmark", "gfm")
 TARGETS = ("AGENTS.md", "CLAUDE.md")
 
+RAW_ROOT_FIXTURES = (
+    ("pre", "\ufeff<PrE>\r\nPrivate example.\r\n", "</pRe>\r\n", 1,
+     "Example: `<style>` is literal.\n"),
+    ("script", '# Notes\n\n   <ScRiPt type="text/plain">\nPrivate example.\n', "</sCrIpT>\n", 3,
+     "Title\n===\n2. Item\n   ~~~text\n   <textarea>\n   Child literal.\n"),
+    ("style", '# Notes\n<style media="screen">\n.example { color: blue; }\n', "</STYLE>\n", 2,
+     '- Item\n  <script type="text/plain">\n  Closed child.\n  </script>\n'),
+    ("textarea", '\ufeff# 팀\r\n\r\n  <TEXTAREA rows="2">\r\nPrivate example.\r\n', "</textarea>\r\n", 3,
+     "# Examples\n```md\n<pre>\nLiteral example.\n```\n"),
+)
+
 
 class ListText(HTMLParser):
     """Collect ordinary list-item text; neither HTML comments nor code count."""
@@ -82,6 +93,8 @@ class MarkdownRender(unittest.TestCase):
         self.assertEqual(rendered_rule_count(f"<!-- <ul><li>{RULE}</li></ul> -->"), 0)
         self.assertEqual(rendered_rule_count(f"<pre><code>- {RULE}</code></pre>"), 0)
         self.assertEqual(rendered_rule_count(f"<ul><li><code>{RULE}</code></li></ul>"), 0)
+        for tag in ("pre", "script", "style", "textarea"):
+            self.assertEqual(rendered_rule_count(f"<{tag}><ul><li>{RULE}</li></ul></{tag}>"), 0)
 
     def test_accepted_wizard_rule_is_rendered_in_each_target(self):
         for label, source in (
@@ -230,6 +243,87 @@ class MarkdownRender(unittest.TestCase):
                 self.assertTrue((self.root / other).read_bytes().startswith(sibling.encode()))
                 self.assert_rule_rendered()
                 self.command("doctor")
+
+
+    def test_handwritten_root_html_rejection_and_manual_recovery_render(self):
+        # Literal root type-1 openers with no matching closer in the handwritten
+        # prefix can hide an otherwise valid stamped managed list. Do not claim
+        # this narrow guard handles arbitrary nested/inline HTML.
+        for i, (tag, original, closing, line, sibling) in enumerate(RAW_ROOT_FIXTURES):
+            for existing in (False, True):
+                name = TARGETS[(i + int(existing)) % len(TARGETS)]
+                with self.subTest(tag=tag, target=name, existing=existing), tempfile.TemporaryDirectory() as sub:
+                    self.root = Path(sub).resolve()
+                    other = next(path for path in TARGETS if path != name)
+                    fixed = original + closing
+                    self.put(".skillstencil/rules.md", "# Team\n- Existing rule.\n")
+                    self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                    self.put(other, sibling)
+                    self.put(name, fixed)
+                    managed = b""
+                    if existing:
+                        self.command("sync", "--apply")
+                        installed = (self.root / name).read_bytes()
+                        self.assertTrue(installed.startswith(fixed.encode()))
+                        managed = installed[len(fixed.encode()):]
+                    # In refresh, the closer is deliberately after the valid
+                    # managed block; it does not close the handwritten prefix.
+                    misplaced = original.encode() + managed + (closing.encode() if existing else b"")
+                    (self.root / name).write_bytes(misplaced)
+                    before = snapshot(self.root)
+                    error = f"{name}: close the handwritten HTML block opened at line {line} with </{tag}>"
+                    for args in (("doctor",), ("sync",), ("sync", "--apply")):
+                        result = subprocess.run([BIN, *args], cwd=self.root,
+                                                capture_output=True, timeout=10)
+                        self.assertEqual(result.returncode, 2, result.stderr)
+                        self.assertIn(error.encode(), result.stderr)
+                        self.assertEqual(snapshot(self.root), before)
+                    with Terminal(self.root) as t:
+                        t.until("Rule (one line")
+                        t.send(RULE + "\n")
+                        t.until(error)
+                        t.exit(2)
+                        self.assertNotIn(b"[y/N]", t.output)
+                        self.assertNotIn(b"Preview:", t.output)
+                        self.assertNotIn(b"Review first", t.output)
+                        self.assertNotIn(b"Private example.", t.output)
+                    self.assertEqual(snapshot(self.root), before)
+                    # Only the user moves/adds the matching closer. The other
+                    # target has a valid inline, fenced or shallow child sample.
+                    (self.root / name).write_bytes(fixed.encode() + managed)
+                    self.command("sync", "--apply")
+                    before = snapshot(self.root)
+                    with Terminal(self.root) as t:
+                        t.until("Rule (one line")
+                        t.send(RULE + "\n")
+                        t.until("[y/N]")
+                        self.assertEqual(snapshot(self.root), before)
+                        t.send("yes\n")
+                        t.until("Applied 3 file change(s)")
+                        t.exit()
+                    self.assertTrue((self.root / name).read_bytes().startswith(fixed.encode()))
+                    self.assertTrue((self.root / other).read_bytes().startswith(sibling.encode()))
+                    self.assert_rule_rendered()
+                    self.command("doctor")
+
+    def test_existing_source_raw_html_append_guard_is_unchanged(self):
+        # Explicit sync of manually authored source is not the new guard's
+        # scope. The existing wizard must still refuse appending to raw source.
+        for tag, source, _, _, _ in RAW_ROOT_FIXTURES:
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as sub:
+                self.root = Path(sub).resolve()
+                self.put(".skillstencil/rules.md", source)
+                self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                self.command("sync", "--apply")
+                before = snapshot(self.root)
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send(RULE + "\n")
+                    t.until(f".skillstencil/rules.md: close the HTML block with </{tag}> before adding a rule.")
+                    t.exit(2)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertNotIn(b"Preview:", t.output)
+                self.assertEqual(snapshot(self.root), before)
 
 
 if __name__ == "__main__":

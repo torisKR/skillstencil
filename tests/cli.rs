@@ -374,6 +374,121 @@ fn unclosed_handwritten_fence_prevents_install_and_refresh() {
 }
 
 #[test]
+fn unclosed_handwritten_root_html_prevents_install_and_refresh() {
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        for (tag, old, closer, line) in [
+            (
+                "pre",
+                "\u{feff}<PrE>\r\nPrivate example.\r\n",
+                "</pRe>\r\n",
+                1,
+            ),
+            (
+                "script",
+                "# Notes\n\n   <ScRiPt type=\"text/plain\">\nPrivate example.\n",
+                "</sCrIpT>\n",
+                3,
+            ),
+            (
+                "style",
+                "# Notes\n<style media=\"screen\">\n.example { color: blue; }\n",
+                "</STYLE>\n",
+                2,
+            ),
+            (
+                "textarea",
+                "\u{feff}# 팀\r\n\r\n  <TEXTAREA rows=\"2\">\r\nPrivate example.\r\n",
+                "</textarea>\r\n",
+                3,
+            ),
+        ] {
+            let r = Repo::new();
+            let other = if name == "AGENTS.md" {
+                "CLAUDE.md"
+            } else {
+                "AGENTS.md"
+            };
+            let expected = format!("{name}: close the handwritten HTML block opened at line {line} with </{tag}> before syncing rules.");
+            r.put(SOURCE, "- Verify current rule.\n");
+            r.put(LIST, "# No skills.\n");
+            r.put(name, old);
+            for (cmd, apply) in [("doctor", false), ("sync", false), ("sync", true)] {
+                let failure = r.cli(cmd, apply, 2);
+                let error = String::from_utf8_lossy(&failure.stderr);
+                assert!(error.contains(&expected), "{error}");
+                assert!(error.contains("Nothing written."), "{error}");
+                assert!(!error.contains("Private example."), "{error}");
+                assert_eq!(r.get(name), old);
+                assert_eq!(r.get(SOURCE), "- Verify current rule.\n");
+                assert_eq!(r.get(LIST), "# No skills.\n");
+                assert!(!r.exists(other));
+                assert!(!r.exists(".skillstencil/generated.tsv"));
+            }
+            let fixed = format!("{old}{closer}");
+            r.put(name, &fixed);
+            r.cli("sync", true, 0);
+            let installed = r.get(name);
+            assert!(installed.starts_with(&fixed));
+            let managed = installed.strip_prefix(&fixed).unwrap();
+            // A valid old stamp does not make the surrounding HTML safe.
+            // Moving the closer after the generated section leaves its
+            // handwritten prefix unclosed, even though the file has a closer.
+            let misplaced = format!("{old}{managed}{closer}");
+            r.put(name, &misplaced);
+            let sibling = r.get(other);
+            let inventory = r.get(".skillstencil/generated.tsv");
+            r.put(SOURCE, "- Verify changed rule.\n");
+            for (cmd, apply) in [("doctor", false), ("sync", false), ("sync", true)] {
+                let failure = r.cli(cmd, apply, 2);
+                let error = String::from_utf8_lossy(&failure.stderr);
+                assert!(error.contains(&expected), "{error}");
+                assert!(error.contains("Nothing written."), "{error}");
+                assert_eq!(r.get(name), misplaced);
+                assert_eq!(r.get(other), sibling);
+                assert_eq!(r.get(".skillstencil/generated.tsv"), inventory);
+                assert_eq!(r.get(SOURCE), "- Verify changed rule.\n");
+                assert_eq!(r.get(LIST), "# No skills.\n");
+            }
+            // Move the owner's closer back; the CLI never edits the prefix.
+            r.put(name, &installed);
+            r.cli("sync", true, 0);
+            assert!(r.get(name).starts_with(&fixed));
+            assert!(r.get(name).contains("Verify changed rule."));
+            r.cli("doctor", false, 0);
+        }
+    }
+}
+
+#[test]
+fn closed_and_literal_raw_html_in_handwritten_prefix_preserve_sync() {
+    for prefix in [
+        "<pre>\nExample.\n</PRE>\n",
+        "# Notes\n<script type=\"text/plain\">\nExample.\n</ScRiPt>\n",
+        "\u{feff}<STYLE>\r\n.example { color: blue; }\r\n</style>\r\n",
+        "<textarea rows=\"2\">\nExample.\n</textarea>\n",
+        "Example: `<script>` is literal.\n",
+        "```md\n<pre>\nExample.\n```\n",
+        "    <textarea>\n    Indented literal.\n",
+        "- Item\n  ```md\n  <style>\n  Child literal.\n",
+        "- Item\n  <script type=\"text/plain\">\n  Closed child.\n  </script>\n",
+    ] {
+        let r = Repo::new();
+        r.put(SOURCE, "- New rule.\n");
+        r.put(LIST, "# No skills.\n");
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            r.put(name, prefix);
+        }
+        r.cli("sync", true, 0);
+        for name in ["AGENTS.md", "CLAUDE.md"] {
+            let text = r.get(name);
+            assert!(text.starts_with(prefix), "{prefix:?}: {text:?}");
+            assert!(text.contains("New rule."));
+        }
+        r.cli("doctor", false, 0);
+    }
+}
+
+#[test]
 fn fence_after_noninterrupting_marker_is_still_a_root_fence() {
     for marker in ["2. Not a list.", "1.", "2.", "*", "+", "-"] {
         let r = Repo::new();
