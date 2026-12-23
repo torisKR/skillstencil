@@ -76,9 +76,9 @@ fn has_managed_profile(root: &Path) -> Result<bool, String> {
     Ok(find_managed_skill(root, |_| true)?.is_some())
 }
 
-// An incomplete checkout may retain only a rendered skill, without root
-// rules or the inventory. Inspect fixed adapter directories, direct eligible
-// IDs and a fixed-size suffix only; never recurse or load whole skill bodies.
+// An incomplete checkout or stale inventory may retain unrecorded rendered
+// skills. Inspect fixed adapter directories, direct eligible IDs and a
+// fixed-size suffix only; never recurse or load whole skill bodies.
 // As with the other I/O, these filesystem checks assume a trusted, idle tree.
 fn find_managed_skill(
     root: &Path,
@@ -101,7 +101,7 @@ fn find_managed_skill(
         for item in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", adapter.skills))? {
             considered += 1;
             if considered > 1024 {
-                return Err("Too many project skill entries to check for managed copies. Review the existing skill folders and restore the original .skillstencil profile and inventory.".into());
+                return Err("Too many project skill entries to safely check for managed copies (limit: 1,024 across both project skill folders). Review which skills are still needed before reducing the number of entries and retrying. No files changed.".into());
             }
             let item = item.map_err(|e| e.to_string())?;
             let name = item.file_name();
@@ -364,8 +364,18 @@ pub(crate) fn sync_sources(root: &Path, body: &str, manifest: &str) -> Result<Ve
                 }
             }
         }
-    } else if let Some(path) = find_managed_skill(root, |id| !entries.contains_key(id))? {
-        return Err(format!("{path}: skill removed from allowlist while the generated inventory is missing. Restore the inventory or review and move or delete old generated copies yourself; no files changed."));
+    }
+
+    // The inventory and catalog may both have been restored from an older
+    // revision, leaving newer copies active. Even a well-formed inventory
+    // matching the current catalog does not prove that no orphan remains.
+    if let Some(path) = find_managed_skill(root, |id| !entries.contains_key(id))? {
+        let reason = if old_index.is_some() {
+            "but not recorded in the generated inventory"
+        } else {
+            "while the generated inventory is missing"
+        };
+        return Err(format!("{path}: skill removed from allowlist {reason}. Restore the inventory or review and move or delete old generated copies yourself; no files changed."));
     }
     let mut targets = Vec::new();
     for a in ADAPTERS {
