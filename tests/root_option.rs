@@ -104,3 +104,70 @@ fn literal_folder_paths_and_ordinary_help_keep_working() {
     assert!(help.status.success(), "{help:?}");
     assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: skillstencil sync"));
 }
+
+#[cfg(unix)]
+#[test]
+fn final_root_symlink_is_rejected_with_or_without_trailing_components() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let real = f.0.join("real");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, f.0.join("alias")).unwrap();
+    let spellings = ["alias", "alias/", "alias/.", "./alias//./.", "alias//"];
+    for spelling in spellings {
+        for apply in [false, true] {
+            let mut args = vec!["init", "--root", spelling];
+            if apply {
+                args.push("--apply");
+            }
+            let out = f.run(&args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("not a symlink"));
+            assert!(out.stdout.is_empty());
+            assert_empty(&real);
+        }
+    }
+    let initialized = f.run(&["init", "--root", "real", "--apply"]);
+    assert!(initialized.status.success(), "{initialized:?}");
+    for spelling in spellings {
+        for args in [
+            vec!["sync", "--root", spelling],
+            vec!["sync", "--root", spelling, "--apply"],
+            vec!["doctor", "--root", spelling],
+        ] {
+            let out = f.run(&args);
+            assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("not a symlink"));
+            assert!(out.stdout.is_empty());
+            assert!(!real.join("AGENTS.md").exists());
+            assert!(!real.join("CLAUDE.md").exists());
+            assert!(!real.join(".agents").exists());
+            assert!(!real.join(".claude").exists());
+            assert!(!real.join(".skillstencil/generated.tsv").exists());
+        }
+    }
+}
+
+#[test]
+fn ordinary_root_trailing_components_and_parent_selection_still_work() {
+    let f = Fixture::new();
+    let target = f.0.join("project");
+    fs::create_dir_all(target.join("nested")).unwrap();
+    let sep = std::path::MAIN_SEPARATOR;
+    for spelling in [
+        format!("project{sep}"),
+        format!("project{sep}."),
+        format!("project{sep}nested{sep}.."),
+    ] {
+        let out = f.run(&["init", "--root", &spelling]);
+        assert!(out.status.success(), "{spelling:?}: {out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("nothing written"));
+        assert!(!target.join(".skillstencil").exists());
+        assert!(!target.join("nested/.skillstencil").exists());
+    }
+    let spelling = format!("project{sep}nested{sep}..");
+    let applied = f.run(&["init", "--root", &spelling, "--apply"]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert!(target.join(".skillstencil/rules.md").is_file());
+    assert!(!target.join("nested/.skillstencil").exists());
+}
