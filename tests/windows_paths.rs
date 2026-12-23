@@ -138,3 +138,35 @@ fn all_commands_reject_a_final_root_junction_with_trailing_separators() {
         assert!(!project.join(".skillstencil/generated.tsv").exists());
     }
 }
+
+#[test]
+fn verbatim_root_spelling_does_not_hide_a_final_junction() {
+    let workspace = Workspace::new();
+    let project = workspace.0.join("project");
+    fs::create_dir(&project).unwrap();
+    let _alias = Workspace::junction(&workspace.0, "alias", "project");
+
+    // Canonicalize only the real containing directory, then append the
+    // junction name. Canonicalizing the junction itself hides the alias.
+    let base = workspace.0.canonicalize().unwrap();
+    let alias = base.join("alias");
+    assert!(matches!(
+        alias.components().next(),
+        Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+    ));
+    for suffix in ["", "\\", "\\."] {
+        let mut spelling = alias.as_os_str().to_owned();
+        spelling.push(suffix);
+        let out = cli(Path::new(&spelling), "init");
+        assert_eq!(out.status.code(), Some(2), "{suffix:?}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not a symlink or reparse point"),
+            "{suffix:?}: {out:?}"
+        );
+        assert!(out.stdout.is_empty());
+        assert!(!project.join(".skillstencil").exists());
+    }
+    let direct = cli(&base.join("project"), "init");
+    assert!(direct.status.success(), "{direct:?}");
+    assert!(project.join(".skillstencil/rules.md").is_file());
+}
