@@ -16,6 +16,79 @@ pub(crate) fn linked(md: &fs::Metadata) -> bool {
     md.file_type().is_symlink()
 }
 
+// Stable std::os::windows::fs::MetadataExt does not expose a hard-link
+// count on our minimum Rust version. Query the documented Windows API using
+// a metadata-only handle, rather than reading file contents or adding a CLI
+// dependency. The caller has already checked every path component for links.
+#[cfg(windows)]
+pub(crate) fn windows_hard_linked(path: &Path) -> std::io::Result<bool> {
+    use std::{
+        ffi::c_void,
+        io,
+        mem::size_of,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
+
+    // FILE_STANDARD_INFO (winbase.h), used with FileStandardInfo.
+    // https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_standard_info
+    #[repr(C)]
+    struct FileStandardInfo {
+        allocation_size: i64,
+        end_of_file: i64,
+        number_of_links: u32,
+        delete_pending: u8,
+        directory: u8,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        #[link_name = "GetFileInformationByHandleEx"]
+        fn get_file_information_by_handle_ex(
+            file: *mut c_void,
+            class: i32,
+            information: *mut c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_STANDARD_INFO_CLASS: i32 = 1;
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info = FileStandardInfo {
+        allocation_size: 0,
+        end_of_file: 0,
+        number_of_links: 0,
+        delete_pending: 0,
+        directory: 0,
+    };
+    // SAFETY: file owns a live Windows HANDLE throughout the call. The
+    // repr(C) buffer has the documented FILE_STANDARD_INFO layout, is
+    // writable, and its exact size fits in DWORD. The chosen information
+    // class is a metadata query; it neither reads nor modifies file contents.
+    let result = unsafe {
+        get_file_information_by_handle_ex(
+            file.as_raw_handle(),
+            FILE_STANDARD_INFO_CLASS,
+            (&mut info as *mut FileStandardInfo).cast(),
+            size_of::<FileStandardInfo>() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if info.number_of_links == 0 || info.directory != 0 || info.delete_pending != 0 {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "could not establish the link count of a regular file",
+        ));
+    }
+    Ok(info.number_of_links > 1)
+}
+
 pub fn validate(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let parts: Vec<_> = Path::new(rel).components().collect();
     let mut path = root.to_path_buf();
@@ -44,6 +117,12 @@ pub fn validate(root: &Path, rel: &str) -> Result<PathBuf, String> {
                         if md.nlink() > 1 {
                             return Err(format!("{rel}: hard-linked file"));
                         }
+                    }
+                    #[cfg(windows)]
+                    if windows_hard_linked(&path)
+                        .map_err(|e| format!("{rel}: could not verify hard-link count: {e}"))?
+                    {
+                        return Err(format!("{rel}: hard-linked file"));
                     }
                     if md.len() > MAX {
                         return Err(format!("{rel}: exceeds 256 KiB"));
