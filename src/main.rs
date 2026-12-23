@@ -242,11 +242,7 @@ fn run() -> Result<u8, String> {
         }
     }
     if apply {
-        for t in &plan {
-            if t.old.as_deref() != Some(t.new.as_str()) {
-                fs_guard::write(&root, &t.path, t.old.as_deref(), &t.new)?;
-            }
-        }
+        fs_guard::apply_plan(&root, &plan)?;
         println!("Applied {changes} file change(s).");
     } else if changes == 0 {
         if command == "init" {
