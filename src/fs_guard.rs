@@ -163,6 +163,38 @@ pub(crate) fn supported_text(data: &str) -> bool {
         && !data.replace("\r\n", "").contains('\r')
 }
 
+#[cfg(windows)]
+const READONLY_DESTINATION: &str = "existing file is read-only; make it writable and retry";
+
+pub(crate) fn apply_plan(root: &Path, plan: &[crate::Target]) -> Result<(), String> {
+    let changes = plan
+        .iter()
+        .filter(|t| t.old.as_deref() != Some(t.new.as_str()));
+
+    // Find known read-only changed destinations before the first write on
+    // Windows. Unchanged files and creates do not need this attribute check.
+    // This is a metadata preflight in a trusted, quiescent tree, not a
+    // transaction; write() still checks paths, permissions and contents.
+    #[cfg(windows)]
+    for t in changes.clone().filter(|t| t.old.is_some()) {
+        let dest = validate(root, &t.path)?;
+        let permissions = fs::symlink_metadata(&dest)
+            .map_err(|e| format!("{}: {e}", t.path))?
+            .permissions();
+        if permissions.readonly() {
+            return Err(format!(
+                "{}: {READONLY_DESTINATION}. Nothing written.",
+                t.path
+            ));
+        }
+    }
+
+    for t in changes {
+        write(root, &t.path, t.old.as_deref(), &t.new)?;
+    }
+    Ok(())
+}
+
 pub fn write(root: &Path, rel: &str, old: Option<&str>, new: &str) -> Result<(), String> {
     if new.len() as u64 > MAX {
         return Err(format!("{rel}: output exceeds 256 KiB"));
@@ -192,7 +224,7 @@ pub fn write(root: &Path, rel: &str, old: Option<&str>, new: &str) -> Result<(),
             // temp writable so cleanup succeeds; never clear user's attribute.
             #[cfg(windows)]
             if permissions.readonly() {
-                return Err("existing file is read-only; make it writable and retry".into());
+                return Err(READONLY_DESTINATION.into());
             }
             f.set_permissions(permissions).map_err(|e| e.to_string())?;
         }
