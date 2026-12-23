@@ -20,10 +20,18 @@ BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstenc
 
 
 class Terminal:
-    def __init__(self, root, command=None, env=None, size=None):
+    def __init__(self, root, command=None, env=None, size=None,
+                 output_processing=True, read_size=65536):
         self.master, slave = pty.openpty()
         self.output = b""
+        self.read_size = read_size
         try:
+            attrs = termios.tcgetattr(slave)
+            self.output_flags = attrs[1]
+            if not output_processing:
+                attrs[1] &= ~termios.OPOST
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                self.output_flags = termios.tcgetattr(slave)[1]
             if size is not None:
                 rows, columns = size
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -48,7 +56,7 @@ class Terminal:
             if not select.select([self.master], [], [], wait)[0]:
                 raise AssertionError(f"timeout: {marker!r}, {self.output!r}")
             try:
-                chunk = os.read(self.master, 65536)
+                chunk = os.read(self.master, self.read_size)
             except OSError as exc:
                 if exc.errno != errno.EIO:
                     raise
@@ -1033,6 +1041,162 @@ class Wizard(unittest.TestCase):
                     t.exit(2)
                 self.assertEqual(snapshot(self.root), changed)
 
+    def large_patch_cli_oracle(self, rule):
+        # Direct non-PTY sync over a disposable shadow, with the exact
+        # proposed source rule. Only normalize sync's create-header spacing.
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "shadow"
+            shutil.copytree(self.root, shadow)
+            source = shadow / ".skillstencil/rules.md"
+            old = source.read_bytes()
+            self.assertTrue(old.endswith(b"\n"))
+            addition = ("- " + rule + "\n").encode()
+            source.write_bytes(old + addition)
+            before = snapshot(shadow)
+            result = subprocess.run([BIN, "sync"], cwd=shadow, capture_output=True,
+                                    timeout=15, check=True)
+            self.assertEqual(snapshot(shadow), before)
+        suffix = b"Preview: 131 change(s); nothing written. Repeat with --apply to write.\n"
+        self.assertTrue(result.stdout.endswith(suffix), result.stdout[-160:])
+        body = re.sub(rb"(?m)^create   ", b"create  ", result.stdout[:-len(suffix)])
+        source_diff = (f"update  .skillstencil/rules.md\n  @@ from line {old.count(bytes([10])) + 1} @@\n"
+                       .encode() + b"+" + addition)
+        self.assertEqual(body.count(b"+x\n"), 128000)
+        return source_diff + body
+
+    @staticmethod
+    def large_patch_diagnostic(raw, full, expected):
+        # Do not normalize repetitions of CR, or count an altered row as valid.
+        # Keep enough raw context to distinguish a lost row from extra CR.
+        split = lambda data: list(re.finditer(rb"(?m)^(?:create|update)  ([^\n]+)\n", data))
+        def counts(data):
+            headers = split(data)
+            return {m.group(1).rstrip(b"\r"): data[m.end():headers[i+1].start()
+                       if i+1 < len(headers) else len(data)].count(b"+x\n")
+                    for i, m in enumerate(headers)}
+        actual_counts, expected_counts = counts(full), counts(expected)
+        bad = [(name, actual_counts.get(name), count) for name, count in expected_counts.items()
+               if actual_counts.get(name) != count]
+        first = next((i for i, (a, b) in enumerate(zip(full, expected)) if a != b),
+                     min(len(full), len(expected)))
+        anomalous = [m.group() for m in re.finditer(rb"\+x\r{2,}\n", raw)][:8]
+        raw_tokens = raw.count(b"+x")
+        normal_crlf = raw.count(b"+x\r\n")
+        duplicate_cr = raw.count(b"+x\r\r\n")
+        return (f"actual bytes={len(full)}, oracle bytes={len(expected)}, "
+                f"raw +x token count={raw_tokens}, raw regular CRLF +x={normal_crlf}, "
+                f"raw duplicate CR +x={duplicate_cr}, "
+                f"raw anomalous rows={anomalous!r}, per-path mismatches={bad!r}, "
+                f"first divergence at {first}: "
+                f"actual={full[max(0,first-20):first+40]!r}, "
+                f"oracle={expected[max(0,first-20):first+40]!r}")
+
+    def test_pty_bulk_lf_transport_matches_exact_bytes(self):
+        # Independent LF-only writer; no SkillStencil diff/render/plan logic.
+        # The child waits for input after the marker so closing the PTY cannot
+        # discard unread output. All writes account for partial writes.
+        writer = ("import os,sys\n"
+                  "payload=b'+x\\n'*128000\n"
+                  "chunk=int(sys.argv[1])\n"
+                  "def send(data):\n"
+                  "    data=memoryview(data)\n"
+                  "    while data:\n"
+                  "        n=os.write(1,data)\n"
+                  "        if n==0: raise OSError('zero-length write')\n"
+                  "        data=data[n:]\n"
+                  "for i in range(0,len(payload),chunk):\n"
+                  "    send(payload[i:i+chunk])\n"
+                  "send(b'TRANSPORT-END\\n')\n"
+                  "sys.stdin.buffer.readline()\n")
+        expected = b"+x\n" * 128000
+        failures = []
+        deadline = time.monotonic() + 75
+        configs = [(True, read, write, delay)
+                   for read in (257, 1023, 65536)
+                   for write in (64, 1024, 4096, 16384)
+                   for delay in (0.01, 0.04)]
+        configs += [(False, read, 16384, 0.04) for read in (257, 1023, 65536)]
+        for post, read, write, delay in configs:
+            self.assertLess(time.monotonic(), deadline, "PTY stress exceeded 75 seconds")
+            command = [sys.executable, "-c", writer, str(write)]
+            with Terminal(self.root, command, size=(12,32), output_processing=post,
+                          read_size=read) as t:
+                if post:
+                    self.assertTrue(t.output_flags & termios.OPOST)
+                    self.assertTrue(t.output_flags & termios.ONLCR)
+                else:
+                    self.assertFalse(t.output_flags & termios.OPOST)
+                time.sleep(delay)
+                t.until("TRANSPORT-END", timeout=max(0.1, min(15, deadline-time.monotonic())))
+                raw = t.output.split(b"TRANSPORT-END", 1)[0]
+                actual = raw.replace(b"\r\n", b"\n") if post else raw
+                expected_raw = expected.replace(b"\n", b"\r\n") if post else expected
+                if raw != expected_raw:
+                    failures.append((post, read, write, delay, len(raw), len(actual),
+                                     raw.count(b"+x"), raw.count(b"+x\r\n"), raw.count(b"+x\r\r\n"),
+                                     actual.count(b"+x\n")))
+                t.send("\n")
+                t.exit()
+        print(f"PTY LF transport: {len(configs)} captures (24 default + 3 OPOST-off), "
+              f"{len(failures)} mismatches.", flush=True)
+        self.assertFalse(failures, f"(OPOST, read size, write size, delay, raw bytes, "
+                         f"normalized bytes, +x tokens, normal CRLF rows, duplicate CR rows, "
+                         f"exact LF rows): {failures!r}")
+
+    def test_paging_fallback_bulk_transport_matches_cli_oracle_repeated(self):
+        rule = "List the test results."
+        self.large_plan_fixture(64)
+        for index in range(64):
+            self.put(f".skillstencil/skills/review-{index:02}.md", "x\n" * 1000)
+        before = snapshot(self.root)
+        expected = self.large_patch_cli_oracle(rule)
+        failures = []
+        deadline = time.monotonic() + 60
+        # Run the raw exact control unconditionally, before all default
+        # captures. It does not excuse a mismatched default ONLCR capture.
+        configs = [(False, 1023, 0.04)]
+        configs += [(True, read, delay) for read in (257, 1023, 65536)
+                    for delay in (0.01, 0.04) for _ in range(2)]
+        for post, read, delay in configs:
+            self.assertLess(time.monotonic(), deadline, "Product PTY stress exceeded 60 seconds")
+            with Terminal(self.root, size=(12, 32), output_processing=post,
+                          read_size=read) as t:
+                try:
+                    self.start(t, rule)
+                    t.until(self.PAGING_SUMMARY)
+                    t.output = b""
+                    t.send("p\n")
+                    t.until("Review first [a/v/m/e/N]:", timeout=15)
+                    self.assertIn(b"Paged preview unavailable", t.output)
+                    t.output = b""
+                    t.send("a\n")
+                    time.sleep(delay)
+                    full = self.full_patch_payload(t, 132)
+                    raw = t.output
+                    if not post:
+                        self.assertFalse(t.output_flags & termios.OPOST)
+                        # The fixture is LF only. No CRLF normalization can
+                        # contribute to this exact output-processing-off check.
+                        self.assertNotIn(b"\r", raw)
+                    if full != expected:
+                        failures.append((post, read, delay,
+                                         self.large_patch_diagnostic(raw, full, expected)))
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("\n")
+                    t.until("Cancelled. Nothing written.")
+                    t.exit()
+                except (AssertionError, ValueError) as error:
+                    # Retain bounded diagnostic context if framing was corrupt.
+                    failures.append((post, read, delay, str(error)[:500],
+                                     len(t.output), t.output.count(b"+x\r\r\n"),
+                                     t.output[-100:]))
+                    if time.monotonic() >= deadline:
+                        break
+            self.assertEqual(snapshot(self.root), before)
+        print(f"Product PTY fallback: {len(configs)} scheduled captures "
+              f"(12 default + 1 OPOST-off), {len(failures)} mismatches.", flush=True)
+        self.assertFalse(failures, f"Product fallback mismatch: {failures!r}")
+
     def test_paging_page_limit_falls_back_to_read_only_summary_and_full_patch(self):
         self.large_plan_fixture(64)
         # Each generated copy has over 1000 short logical lines. More than
@@ -1060,9 +1224,44 @@ class Wizard(unittest.TestCase):
             self.assertEqual(snapshot(self.root), before)
             t.output = b""
             t.send("a\n")
-            full = self.full_patch_payload(t, 132)
-            self.assertEqual(len(self.diff_blocks(full)), 132)
-            self.assertGreater(full.count(b"+x\n"), 128000 - 1)
+            try:
+                full = self.full_patch_payload(t, 132)
+            except (AssertionError, ValueError) as error:
+                raw = t.output
+                self.fail(f"Full capture framing: {str(error)[:300]}, raw bytes={len(raw)}, "
+                          f"raw +x tokens={raw.count(bytes([43,120]))}, "
+                          f"duplicate CR rows={raw.count(bytes([43,120,13,13,10]))}, tail={raw[-150:]!r}")
+            raw = t.output
+            expected = self.large_patch_cli_oracle("List the test results.")
+            diagnostic = ""
+            if full != expected:
+                diagnostic = self.large_patch_diagnostic(raw, full, expected)
+                # Diagnostic only: repeat with output translation disabled to
+                # isolate transport from application output. This cannot make
+                # a failed default capture pass.
+                try:
+                    with Terminal(self.root, size=(12, 32), output_processing=False) as plain:
+                        self.start(plain, "List the test results.")
+                        plain.until(self.PAGING_SUMMARY)
+                        plain.output = b""
+                        plain.send("p\n")
+                        plain.until("Review first [a/v/m/e/N]:", timeout=15)
+                        plain.output = b""
+                        plain.send("a\n")
+                        unprocessed = self.full_patch_payload(plain, 132)
+                        self.assertFalse(plain.output_flags & termios.OPOST)
+                        self.assertNotIn(b"\r", plain.output)
+                        diagnostic += (f"; OPOST-off exact={unprocessed == expected}, "
+                                       f"LF rows={unprocessed.count(bytes([43,120,10]))}")
+                        self.assertEqual(snapshot(self.root), before)
+                        plain.send("\n")
+                        plain.until("Cancelled. Nothing written.")
+                        plain.exit()
+                except (AssertionError, ValueError) as error:
+                    diagnostic += f"; OPOST-off diagnostic error: {str(error)[:500]}"
+            self.assertEqual(len(self.diff_blocks(full)), 132, diagnostic)
+            self.assertGreater(full.count(b"+x\n"), 128000 - 1, diagnostic)
+            self.assertTrue(full == expected, diagnostic)
             self.assertEqual(snapshot(self.root), before)
             t.send("\n")
             t.until("Cancelled. Nothing written.")
