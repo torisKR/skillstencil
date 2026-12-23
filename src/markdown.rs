@@ -301,6 +301,63 @@ fn terminal_child_comment_offset(
     .then_some(offset + 1)
 }
 
+// This intentionally recognizes only an ordinary, unambiguous prose
+// line, not a general Markdown paragraph or inline markup parser.
+fn clear_prose_line(text: &str) -> bool {
+    text.starts_with(char::is_alphabetic) && !text.contains(['<', '>', '|', '`', '[', ']', '\\'])
+}
+
+// Only simple root headings and plain single-space list items can
+// precede the extra dedup context. Once the source contains another
+// structure, leave later paragraphs to the existing shallow scan.
+fn clear_prefix_line(text: &str) -> bool {
+    if atx_heading(text) {
+        return clear_prose_line(text.trim_start_matches('#').trim_start_matches([' ', '\t']));
+    }
+    text.strip_prefix(['-', '+', '*'])
+        .and_then(|tail| tail.strip_prefix(' '))
+        .is_some_and(clear_prose_line)
+}
+
+// Without a blank or EOF, only a clearly interrupting plain sibling
+// or heading can terminate this extra dedup item. In particular an
+// over-indented heading-looking line may be a lazy continuation.
+fn clear_rule_boundary(mut following: std::str::Lines<'_>) -> bool {
+    let Some(line) = following.next() else {
+        return true;
+    };
+    let text = line.trim_start_matches([' ', '\t']);
+    text.is_empty()
+        || (after_padding(0, &line[..line.len() - text.len()]) <= 3 && clear_prefix_line(text))
+}
+
+// A single-digit ordered-looking line numbered other than 1 cannot
+// interrupt a paragraph. In the narrow clear-prose case, its apparent
+// shallow content column (three spaces) does not own the immediate
+// following root item. This is only a dedup check, not a change to the
+// scanner's HTML/fence/comment or general list ownership rules.
+fn root_rule_after_ordered_prose(
+    mut following: std::str::Lines<'_>,
+    exact: &str,
+    body: &str,
+) -> bool {
+    let Some(line) = following.find(|line| !line.trim_matches([' ', '\t']).is_empty()) else {
+        return false;
+    };
+    let Some(text) = line.strip_prefix("   ") else {
+        return false;
+    };
+    let Some(tail) = text.strip_prefix(['-', '+', '*']) else {
+        return false;
+    };
+    let content = tail.trim_start_matches([' ', '\t']);
+    let padding = after_padding(4, &tail[..tail.len() - content.len()]) - 4;
+    (1..=4).contains(&padding)
+        && clear_prose_line(content)
+        && clear_rule_boundary(following.clone())
+        && matching_item_column(text, 3, exact, body).is_some_and(|col| whole_item(following, col))
+}
+
 pub(crate) enum OpenRootBlock {
     Fence(usize),
     RawTag { line: usize, closing: &'static str },
@@ -347,6 +404,9 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
     let mut last_blank = true;
     let mut root_paragraph = false;
     let mut root_atx = false;
+    let mut found_special = false;
+    let mut previous_clear_root_prose = false;
+    let mut clear_prefix = true;
     let mut following = source.lines();
     let mut open = None;
     let mut comment_line = None;
@@ -362,6 +422,11 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
         let was_blank = std::mem::replace(&mut last_blank, text.is_empty());
         let in_paragraph = std::mem::take(&mut root_paragraph);
         let after_root_atx = std::mem::take(&mut root_atx);
+        let after_clear_root_prose = std::mem::take(&mut previous_clear_root_prose);
+        let before_clear_prefix = clear_prefix;
+        if wanted.is_some() && !text.is_empty() {
+            clear_prefix &= indent == 0 && clear_prefix_line(text);
+        }
         // An opening ATX heading has no paragraph to continue lazily. Only
         // use that guarantee on the next line: an indented child can start one.
         let after_list_atx = list
@@ -467,6 +532,30 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
         }
         root_paragraph = !starts_block(text, !in_paragraph);
         if let Some((exact, body)) = wanted {
+            // Only a new column-zero clear paragraph after an explicitly
+            // simple prefix qualifies. A real blank ends a prior plain
+            // list; an ATX heading can also start a fresh paragraph.
+            // Do not infer root context after tables, lazy continuations,
+            // quoted/HTML/fenced blocks or other ambiguous structures.
+            previous_clear_root_prose = before_clear_prefix
+                && (was_blank || after_root_atx)
+                && indent == 0
+                && root_paragraph
+                && clear_prose_line(text);
+            if after_clear_root_prose
+                && in_paragraph
+                && !was_blank
+                && indent == 0
+                && list.as_ref().is_some_and(|item| item.col == 3)
+                && matches!(text.as_bytes(), [b'0' | b'2'..=b'9', b'.' | b')', b' ', ..])
+                && clear_prose_line(text[2..].trim_start_matches([' ', '\t']))
+                && root_rule_after_ordered_prose(following.clone(), exact, body)
+            {
+                // Keep scanning for existing append guards in later source.
+                // Only ordinary matches recognized by the old scanner
+                // retain their original early-return behavior.
+                found_special = true;
+            }
             if matching_item_column(text, indent, exact, body)
                 .is_some_and(|col| whole_item(following.clone(), col))
             {
@@ -498,13 +587,132 @@ fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
         )
         .into());
     }
-    Ok(false)
+    Ok(found_special)
 }
 
 #[cfg(test)]
 mod root_block_tests {
     use super::{has_rule, open_root_block, OpenRootBlock};
     use crate::profile;
+
+    #[test]
+    fn plain_root_ordered_looking_prose_does_not_own_the_next_rule() {
+        const RULE: &str = "Record the tested device.";
+        for prefix in [
+            "Introductory paragraph.\n2. Not an ordered list.\n   - ",
+            "Introductory paragraph.\n2. Not an ordered list.\n\n   - ",
+            "Introductory paragraph.\n2) Not an ordered list.\n   * ",
+            "Introductory paragraph.\n2. Not an ordered list.\n  - ",
+            "# Project rules\nIntroductory paragraph.\n2. Not an ordered list.\n   - ",
+            "# Project rules\n\nIntroductory paragraph.\n2. Not an ordered list.\n   - ",
+            "# Project rules\n- Earlier rule.\n\nIntroductory paragraph.\n2. Not an ordered list.\n   - ",
+        ] {
+            let source = format!("{prefix}{RULE}\n");
+            assert!(has_rule(&source, RULE, RULE).unwrap(), "{source:?}");
+        }
+        for prefix in [
+            "Introductory paragraph.\n1. Ordered item.\n   - ",
+            "# Heading\n2. Ordered item.\n   - ",
+            "Title\n===\n2. Ordered item.\n   - ",
+            "Introductory paragraph.\n\n2. Ordered item.\n   - ",
+            "| Column | Value |\n| --- | --- |\n2. Possible ordered item.\n   - ",
+            "> Quoted paragraph.\nLazy continuation.\n2. Not an ordered list.\n   - ",
+            "- Parent paragraph.\nLazy continuation.\n2. Not an ordered list.\n   - ",
+            "Introductory paragraph.\n2. Not an ordered list.\n   -     ",
+            "> Quote.\n\nIntroductory paragraph.\n2. Not an ordered list.\n   - ",
+            "<script></script><script>\n\nIntroductory paragraph.\n2. Not an ordered list.\n   - ",
+            "# Project rules\n- Parent paragraph.\nLazy continuation.\n2. Not an ordered list.\n   - ",
+        ] {
+            let source = format!("{prefix}{RULE}\n");
+            assert!(!has_rule(&source, RULE, RULE).unwrap(), "{source:?}");
+        }
+        let qualified = format!("Introductory paragraph.\n2. Not an ordered list.\n   - {RULE}\n     Only this context.\n");
+        assert!(!has_rule(&qualified, RULE, RULE).unwrap());
+        for continuation in [
+            "    # Heading-looking continuation.",
+            "<span>Continuation.</span>",
+            "2. Not a clear sibling.",
+        ] {
+            let source = format!(
+                "Introductory paragraph.\n2. Not an ordered list.\n   - {RULE}\n{continuation}\n"
+            );
+            assert!(!has_rule(&source, RULE, RULE).unwrap(), "{source:?}");
+        }
+        for clear_boundary in ["   - Another rule.", "\nAfter item notes."] {
+            let source = format!(
+                "Introductory paragraph.\n2. Not an ordered list.\n   - {RULE}\n{clear_boundary}\n"
+            );
+            assert!(has_rule(&source, RULE, RULE).unwrap(), "{source:?}");
+        }
+        let fence = format!(
+            "Introductory paragraph.\n2. Not an ordered list.\n   ```md\n   - {RULE}\n   ```\n"
+        );
+        assert!(!has_rule(&fence, RULE, RULE).unwrap());
+        for marker in ["2.", "2)"] {
+            for spaces in ["  ", "   "] {
+                let source = format!("Introductory paragraph.\n{marker} Not an ordered list.\n\n{spaces}<!-- unfinished synthetic note\n");
+                assert_eq!(has_rule(&source, RULE, RULE).unwrap_err(),
+                    format!("{}:4: close the nested HTML comment with --> on the same line before adding a rule. Nothing written.", profile::RULES));
+            }
+        }
+    }
+
+    #[test]
+    fn newly_recognized_rule_does_not_bypass_later_append_guards() {
+        const RULE: &str = "Record the tested device.";
+        let prefix = format!("Introductory paragraph.\n2. Not an ordered list.\n   - {RULE}\n\n");
+        for (suffix, remedy) in [
+            (
+                "```md\nExample.\n",
+                "close the Markdown code fence before adding a rule.",
+            ),
+            (
+                "<pre>\nExample.\n",
+                "close the HTML block with </pre> before adding a rule.",
+            ),
+            (
+                "<script>\nExample.\n",
+                "close the HTML block with </script> before adding a rule.",
+            ),
+            (
+                "<style>\nExample.\n",
+                "close the HTML block with </style> before adding a rule.",
+            ),
+            (
+                "<textarea>\nExample.\n",
+                "close the HTML block with </textarea> before adding a rule.",
+            ),
+        ] {
+            assert_eq!(
+                has_rule(&format!("{prefix}{suffix}"), RULE, RULE).unwrap_err(),
+                format!("{}: {remedy} Nothing written.", profile::RULES)
+            );
+        }
+        for (suffix, line, remedy) in [
+            (
+                "<!-- unfinished note\n",
+                5,
+                "close the HTML comment with --> before adding a rule.",
+            ),
+            (
+                "- Later item.\n\n  <!-- unfinished note\n",
+                7,
+                "close the nested HTML comment with --> on the same line before adding a rule.",
+            ),
+        ] {
+            assert_eq!(
+                has_rule(&format!("{prefix}{suffix}"), RULE, RULE).unwrap_err(),
+                format!("{}:{line}: {remedy} Nothing written.", profile::RULES)
+            );
+        }
+        // An ordinary exact match found by the old scan still has its
+        // original early-return behavior.
+        let old_match = format!("- {RULE}\n\n```md\nExample.\n");
+        assert!(has_rule(&old_match, RULE, RULE).unwrap());
+        // A later closed example doesn't negate a valid earlier match.
+        let closed = format!("{prefix}```md\nExample.\n```\n");
+        assert!(has_rule(&closed, RULE, RULE).unwrap());
+    }
 
     #[test]
     fn unclosed_root_type_one_html_tracks_physical_opener_line() {
