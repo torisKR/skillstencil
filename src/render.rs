@@ -24,10 +24,20 @@ fn checksum(text: &str) -> String {
     format!("{hash:016x}")
 }
 
+fn ensure_root_fence_closed(before: &str) -> Result<(), String> {
+    if let Some(line) = crate::markdown::open_root_fence_line(before) {
+        return Err(format!(
+            "close the handwritten Markdown code fence opened at line {line} before syncing rules. Nothing written."
+        ));
+    }
+    Ok(())
+}
+
 pub fn rules(old: &str, rules: &str) -> Result<String, String> {
     let body = format!("{}\n", rules.trim_end_matches('\n'));
     let block = format!("{BEGIN}{} -->\n{body}{END}", checksum(&body));
     if !old.contains(TAG) {
+        ensure_root_fence_closed(old)?;
         let sep = if matches!(old, "" | UTF8_BOM) {
             ""
         } else if old.ends_with('\n') {
@@ -64,6 +74,7 @@ pub fn rules(old: &str, rules: &str) -> Result<String, String> {
             "managed rules changed; reconcile edits with .skillstencil/rules.md first".into(),
         );
     }
+    ensure_root_fence_closed(before)?;
     let block = if crlf {
         block.replace('\n', "\r\n")
     } else {

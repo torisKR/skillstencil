@@ -192,6 +192,32 @@ impl HtmlEnd {
     }
 }
 
+// A contiguous '=' or '-' underline can turn a paragraph into a heading.
+fn setext_underline(text: &str) -> bool {
+    let line = text.trim_end_matches([' ', '\t']);
+    line.as_bytes()
+        .first()
+        .is_some_and(|&marker| matches!(marker, b'=' | b'-') && line.bytes().all(|b| b == marker))
+}
+
+// A nonempty unordered item or an ordered item numbered 1 can interrupt
+// ordinary prose. Empty markers and other ordered starts cannot. In a
+// handwritten prefix, mistaking one of those for a list could hide a root fence.
+fn cannot_interrupt_paragraph(text: &str) -> bool {
+    if matches!(text.trim_end_matches([' ', '\t']), "-" | "+" | "*") {
+        return true;
+    }
+    let digits = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (1..=9).contains(&digits)
+        && text[digits..]
+            .strip_prefix(['.', ')'])
+            .filter(|tail| tail.is_empty() || tail.starts_with([' ', '\t']))
+            .is_some_and(|tail| {
+                text[..digits].trim_start_matches('0') != "1"
+                    || tail.trim_matches([' ', '\t']).is_empty()
+            })
+}
+
 // A sibling list can start at any number after an existing list item. A plain
 // line at the same indentation can still be a lazy continuation of its paragraph.
 fn starts_block(text: &str, allow_standalone_tag: bool) -> bool {
@@ -274,7 +300,38 @@ fn terminal_child_comment_offset(
     .then_some(offset + 1)
 }
 
+enum ScanError {
+    OpenFence(usize),
+    Other(String),
+}
+
+impl From<String> for ScanError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 pub(crate) fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, String> {
+    scan(source, Some((exact, body))).map_err(|e| match e {
+        ScanError::OpenFence(_) => format!(
+            "{}: close the Markdown code fence before adding a rule. Nothing written.",
+            profile::RULES
+        ),
+        ScanError::Other(message) => message,
+    })
+}
+
+// A generated section starts at the root. Of fenced blocks, only a
+// still-open root fence before that section can absorb it. Don't apply the wizard's rule-append
+// checks to handwritten prose, which may have unrelated HTML.
+pub(crate) fn open_root_fence_line(source: &str) -> Option<usize> {
+    match scan(source, None) {
+        Err(ScanError::OpenFence(line)) => Some(line),
+        _ => None,
+    }
+}
+
+fn scan(source: &str, wanted: Option<(&str, &str)>) -> Result<bool, ScanError> {
     let mut html: Option<HtmlEnd> = None;
     let mut last_blank = true;
     let mut root_paragraph = false;
@@ -305,7 +362,7 @@ pub(crate) fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, St
             }
             continue;
         }
-        if let Some((marker, min)) = open {
+        if let Some((marker, min, _)) = open {
             if delimiter.is_some_and(|(ch, len, tail)| {
                 ch == marker && len >= min && tail.trim_matches([' ', '\t']).is_empty()
             }) {
@@ -325,6 +382,15 @@ pub(crate) fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, St
         if list.is_some() && !after_list_atx && !was_blank && !starts_block(text, true) {
             continue; // A lazily continued list paragraph still owns its nested examples.
         }
+        if wanted.is_none() && in_paragraph && !was_blank {
+            if setext_underline(text) {
+                continue; // A completed root heading ends the paragraph.
+            }
+            if cannot_interrupt_paragraph(text) {
+                root_paragraph = true;
+                continue;
+            }
+        }
         list = shallow_list(text, indent);
         // After the generated header, a leading source BOM is content;
         // it prevents a first-line ATX heading just as it prevents a list marker.
@@ -335,7 +401,7 @@ pub(crate) fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, St
         }
         if let Some((ch, len, tail)) = delimiter {
             if ch == b'~' || !tail.contains('`') {
-                open = Some((ch, len));
+                open = Some((ch, len, index + 1));
                 continue;
             }
         }
@@ -377,21 +443,24 @@ pub(crate) fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, St
         // If an ordered-looking line is just prose, the comment still
         // can be a raw root block with two or three spaces, but cannot
         // use a list item's deeper content indentation.
-        if indent == 0 && (unordered_col.is_some() || ordered_col.is_some()) {
+        if wanted.is_some() && indent == 0 && (unordered_col.is_some() || ordered_col.is_some()) {
             if let Some(offset) = terminal_child_comment_offset(following.clone(), child_col) {
                 let line = index + offset + 1;
                 return Err(format!(
                     "{}:{line}: close the nested HTML comment with --> on the same line \
                      before adding a rule. Nothing written.",
                     profile::RULES
-                ));
+                )
+                .into());
             }
         }
         root_paragraph = !starts_block(text, !in_paragraph);
-        if matching_item_column(text, indent, exact, body)
-            .is_some_and(|col| whole_item(following.clone(), col))
-        {
-            return Ok(true);
+        if let Some((exact, body)) = wanted {
+            if matching_item_column(text, indent, exact, body)
+                .is_some_and(|col| whole_item(following.clone(), col))
+            {
+                return Ok(true);
+            }
         }
     }
     if let Some(end) = html {
@@ -402,19 +471,18 @@ pub(crate) fn has_rule(source: &str, exact: &str, body: &str) -> Result<bool, St
         return Err(format!(
             "{}: {remedy} before adding a rule. Nothing written.",
             profile::RULES
-        ));
+        )
+        .into());
     }
-    if open.is_some() {
-        return Err(format!(
-            "{}: close the Markdown code fence before adding a rule. Nothing written.",
-            profile::RULES
-        ));
+    if let Some((_, _, line)) = open {
+        return Err(ScanError::OpenFence(line));
     }
     if let Some(line) = comment_line {
         return Err(format!(
             "{}:{line}: close the HTML comment with --> before adding a rule. Nothing written.",
             profile::RULES
-        ));
+        )
+        .into());
     }
     Ok(false)
 }
