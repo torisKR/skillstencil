@@ -82,6 +82,8 @@ fn has_managed_profile(root: &Path) -> Result<bool, String> {
 // skills. Inspect fixed adapter directories, direct ASCII case variants of
 // eligible IDs and a fixed-size suffix only; never recurse or load whole skill
 // bodies. Fold case only for discovery, not catalog validation or adoption.
+// A listed case variant also requires review if its retained managed copy
+// would otherwise be duplicated by creating a genuinely absent canonical file.
 // As with the other I/O, these filesystem checks assume a trusted, idle tree.
 fn find_managed_skill(
     root: &Path,
@@ -112,15 +114,37 @@ fn find_managed_skill(
                 continue;
             };
             let id = actual.to_ascii_lowercase();
-            if !id_ok(&id) || !matches_id(&id) {
+            if !id_ok(&id) {
                 continue;
             }
+            let matched = matches_id(&id);
+            if !matched && actual == id {
+                continue;
+            }
+            let missing_canonical = if matched {
+                None
+            } else {
+                let canonical = format!("{}/{id}/SKILL.md", adapter.skills);
+                let dest = fs_guard::validate(root, &canonical)?;
+                // Probe the actual filesystem. If canonical spelling already
+                // resolves (including on a case-insensitive volume), this is
+                // not a create; do not infer identity or inspect the alias.
+                match fs::symlink_metadata(dest) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(canonical),
+                    Err(e) => return Err(format!("{canonical}: {e}")),
+                }
+            };
             if !plain_dir(&item.path())? {
                 continue;
             }
             if managed_skill_trailer(&item.path().join("SKILL.md"))? {
                 // Diagnostics must name the real entry, not its folded ID.
-                return Ok(Some(format!("{}/{actual}/SKILL.md", adapter.skills)));
+                let actual_path = format!("{}/{actual}/SKILL.md", adapter.skills);
+                if let Some(canonical) = missing_canonical {
+                    return Err(format!("{actual_path}: retained managed skill uses a case-variant folder and canonical destination {canonical} is missing. Move the retained copy outside project skill folders or restore its canonical folder spelling before syncing. No files changed."));
+                }
+                return Ok(Some(actual_path));
             }
         }
     }

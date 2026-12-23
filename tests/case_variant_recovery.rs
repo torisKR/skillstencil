@@ -259,28 +259,169 @@ fn unrelated_or_invalid_case_names_are_not_adopted() {
     }
 }
 
+fn canonical_present(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(md) => {
+            assert!(md.is_file());
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("{path:?}: {e}"),
+    }
+}
+
 #[test]
-fn listed_case_alias_is_not_misclassified_as_removed() {
+fn listed_case_alias_requires_recovery_only_before_new_canonical_creation() {
+    for adapter in ADAPTERS {
+        for alias in ["Review-Patch", "REVIEW-PATCH"] {
+            let fixture = Workspace::synced();
+            let root = &fixture.0;
+            let (actual, original) = rename_generated(root, adapter, alias);
+            let canonical_path = format!("{adapter}/review-patch/SKILL.md");
+            let canonical = root.join(&canonical_path);
+            if canonical_present(&canonical) {
+                // Actual case-insensitive lookup resolves the retained copy.
+                // No new destination is planned and the healthy no-op stays valid.
+                let before = snapshot(root);
+                for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                    let out = run(root, args);
+                    assert!(out.status.success(), "{args:?}: {out:?}");
+                    assert_eq!(snapshot(root), before);
+                }
+                assert_eq!(fs::read(actual).unwrap(), original);
+                continue;
+            }
+            // Include the bounded trailing-blank scanner interaction without
+            // changing the existing canonical-file checks on insensitive volumes.
+            let mut retained = original.clone();
+            if alias == "REVIEW-PATCH" {
+                retained.extend_from_slice(b"\r\n");
+                fs::write(&actual, &retained).unwrap();
+                fs::write(root.join(INDEX), INDEX_HEADER).unwrap();
+            }
+            let before = snapshot(root);
+            let expected = format!("{adapter}/{alias}/SKILL.md: retained managed skill uses a case-variant folder and canonical destination {canonical_path} is missing.");
+            for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                let out = run(root, args);
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+                let error = String::from_utf8_lossy(&out.stderr);
+                assert!(error.contains(&expected), "{out:?}");
+                assert!(error.contains("Move the retained copy outside project skill folders or restore its canonical folder spelling before syncing. No files changed."), "{out:?}");
+                assert_eq!(snapshot(root), before);
+                assert!(!canonical_present(&canonical));
+                assert_eq!(fs::read(&actual).unwrap(), retained);
+            }
+
+            // The owner chooses a recovery, never the tool. Test both supported
+            // routes: restore canonical spelling or move the retained copy out.
+            let moved = root.join("owner-retained-skill");
+            fs::rename(actual.parent().unwrap(), &moved).unwrap();
+            if alias == "Review-Patch" {
+                fs::rename(&moved, canonical.parent().unwrap()).unwrap();
+            }
+            let out = run(root, &["sync", "--apply"]);
+            assert!(out.status.success(), "{out:?}");
+            assert!(run(root, &["doctor"]).status.success());
+            assert_eq!(fs::read(&canonical).unwrap(), original);
+            if alias == "REVIEW-PATCH" {
+                assert_eq!(fs::read(moved.join("SKILL.md")).unwrap(), retained);
+            }
+        }
+    }
+}
+
+#[test]
+fn listed_case_alias_guard_preserves_unmanaged_and_existing_duplicate_policy() {
     for adapter in ADAPTERS {
         let fixture = Workspace::synced();
         let root = &fixture.0;
-        let (actual, contents) = rename_generated(root, adapter, "Review-Patch");
+        let (actual, original) = rename_generated(root, adapter, "Review-Patch");
         let canonical = root.join(adapter).join("review-patch/SKILL.md");
+        let manual = b"Independent manually maintained skill.\n";
+        fs::write(&actual, manual).unwrap();
+        let before = snapshot(root);
+        if canonical_present(&canonical) {
+            // On a case-insensitive volume the manual file is the canonical
+            // destination itself, so the existing unmanaged-file conflict wins.
+            for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                let out = run(root, args);
+                assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("unmanaged skill already exists"),
+                    "{out:?}"
+                );
+                assert_eq!(snapshot(root), before);
+            }
+            continue;
+        }
+        // Unstamped actual alias and invalid folded ID are not managed copies.
+        let invalid = root.join(adapter).join("Review_Patch");
+        fs::create_dir(&invalid).unwrap();
+        fs::write(invalid.join("SKILL.md"), &original).unwrap();
         let before = snapshot(root);
         let doctor = run(root, &["doctor"]);
-        // On case-insensitive volumes the alias is the current canonical file;
-        // on case-sensitive volumes a planned creation remains drift. This
-        // test deliberately does not apply that creation or claim a duplicate
-        // active-catalog policy change.
-        assert_eq!(
-            doctor.status.code(),
-            Some(if canonical.exists() { 0 } else { 1 }),
-            "{doctor:?}"
-        );
-        let preview = run(root, &["sync"]);
-        assert!(preview.status.success(), "{preview:?}");
+        assert_eq!(doctor.status.code(), Some(1), "{doctor:?}");
+        assert!(run(root, &["sync"]).status.success());
         assert_eq!(snapshot(root), before);
-        assert_eq!(fs::read(actual).unwrap(), contents);
+        assert!(run(root, &["sync", "--apply"]).status.success());
+        assert_eq!(fs::read(&actual).unwrap(), manual);
+        assert_eq!(fs::read(invalid.join("SKILL.md")).unwrap(), original);
+        assert_eq!(fs::read(&canonical).unwrap(), original);
+
+        // Both independent files already exist, which is intentionally not
+        // a new-create conflict. No adoption or deletion of the old alias.
+        fs::write(&actual, &original).unwrap();
+        let before = snapshot(root);
+        for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+            let out = run(root, args);
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            assert_eq!(snapshot(root), before);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn listed_case_alias_create_guard_does_not_follow_links() {
+    use std::os::unix::fs::symlink;
+    for adapter in ADAPTERS {
+        for kind in ["directory", "file", "hardlink"] {
+            let fixture = Workspace::synced();
+            let root = &fixture.0;
+            let (actual, original) = rename_generated(root, adapter, "Review-Patch");
+            let canonical = root.join(adapter).join("review-patch/SKILL.md");
+            if canonical_present(&canonical) {
+                // Cannot create an independent case alias on this volume.
+                continue;
+            }
+            let moved = root.join("owner-retained-skill");
+            fs::rename(actual.parent().unwrap(), &moved).unwrap();
+            let outside = moved.join("SKILL.md");
+            match kind {
+                "directory" => symlink(&moved, actual.parent().unwrap()).unwrap(),
+                "file" | "hardlink" => {
+                    fs::create_dir(actual.parent().unwrap()).unwrap();
+                    if kind == "file" {
+                        symlink(&outside, &actual).unwrap();
+                    } else {
+                        fs::hard_link(&outside, &actual).unwrap();
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let before = snapshot(root);
+            let doctor = run(root, &["doctor"]);
+            assert_eq!(doctor.status.code(), Some(1), "{doctor:?}");
+            let preview = run(root, &["sync"]);
+            assert!(preview.status.success(), "{preview:?}");
+            assert_eq!(snapshot(root), before);
+            let applied = run(root, &["sync", "--apply"]);
+            assert!(applied.status.success(), "{applied:?}");
+            assert_eq!(fs::read(&outside).unwrap(), original);
+            assert_eq!(fs::read(&actual).unwrap(), original);
+            assert_eq!(fs::read(&canonical).unwrap(), original);
+            assert!(run(root, &["doctor"]).status.success());
+        }
     }
 }
 

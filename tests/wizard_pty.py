@@ -2112,6 +2112,69 @@ class Wizard(unittest.TestCase):
             t.exit(2)
         self.assertEqual(snapshot(self.root), now)
 
+    def test_listed_case_alias_create_conflict_is_rechecked_at_wizard_review(self):
+        for adapter in (".agents/skills", ".claude/skills"):
+            for stage in ("first", "confirm", "additional"):
+                with self.subTest(adapter=adapter, stage=stage), tempfile.TemporaryDirectory() as tmp:
+                    self.root = Path(tmp).resolve()
+                    self.command("init", "--apply")
+                    self.command("sync", "--apply")
+                    parent = self.root / adapter
+                    canonical = parent / "review-patch"
+                    alias = parent / "Review-Patch"
+                    original = (canonical / "SKILL.md").read_bytes()
+
+                    def rename():
+                        intermediate = parent / "__skillstencil_case_move"
+                        canonical.rename(intermediate)
+                        intermediate.rename(alias)
+                        self.assertIn(alias.name, [p.name for p in parent.iterdir()])
+                        try:
+                            (canonical / "SKILL.md").lstat()
+                        except FileNotFoundError:
+                            return False
+                        return True
+
+                    diagnostic = (f"{adapter}/Review-Patch/SKILL.md: retained managed skill uses a case-variant folder "
+                                  f"and canonical destination {adapter}/review-patch/SKILL.md is missing.")
+                    with Terminal(self.root) as t:
+                        if stage == "first":
+                            resolved = rename()
+                            before = snapshot(self.root)
+                            self.start(t, "Check the pending rule.")
+                        else:
+                            self.preview(t, "Check the pending rule.")
+                            if stage == "additional":
+                                t.send("m\n")
+                                t.until(self.BATCH_ADD)
+                            t.output = b""
+                            resolved = rename()
+                            before = snapshot(self.root)
+                            t.send("y\n" if stage == "confirm" else "Check the next rule too.\n")
+
+                        if not resolved:
+                            t.until(diagnostic)
+                            t.exit(2)
+                            self.assertIn(b"No files changed.", t.output)
+                            self.assertNotIn(b"[y/N]", t.output)
+                            self.assertNotIn(b"Applied", t.output)
+                            self.assertEqual(snapshot(self.root), before)
+                            self.assertFalse((canonical / "SKILL.md").exists())
+                        elif stage == "confirm":
+                            # Spelling resolves to the already disclosed file, not
+                            # a new path; the ordinary rule-only apply still works.
+                            t.until("Applied 3 file change(s)")
+                            t.exit()
+                        else:
+                            t.until("[y/N]")
+                            t.send("\n")
+                            t.until("Cancelled.")
+                            t.exit()
+                            self.assertEqual(snapshot(self.root), before)
+                    self.assertEqual((alias / "SKILL.md").read_bytes(), original)
+                    if resolved:
+                        self.command("doctor")
+
     def test_input_conflict_or_link_prevents_partial_application(self):
         for case in ("invalid-existing", "skill-collision", "symlink", "orphan", "edited", "partial", "invalid-entry"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as sub:
