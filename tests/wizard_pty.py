@@ -794,7 +794,7 @@ class Wizard(unittest.TestCase):
         if index == 1:
             self.assertFalse(previous)
         verb = b"finish" if index == count else b"next"
-        menu = b"\nPage review [Enter: " + verb + b", b: back, a: all, e: edit, q: cancel]:"
+        menu = b"\nPage review [Enter: " + verb + b", b: back, a: all, r: review menu, e: edit, q: cancel]:"
         framing = (b"" if payload.endswith(b"\n") else b"\n") + menu
         self.assertTrue(output[h.end() + length:].startswith(framing), output[-300:])
         self.assertNotIn(b"[y/N]", output)
@@ -1008,6 +1008,90 @@ class Wizard(unittest.TestCase):
                 t.until("Cancelled. Nothing written.")
                 t.exit()
             self.assertEqual(snapshot(self.root), before)
+
+    def test_paging_return_to_review_menu_discards_disclosure_not_frozen_plan(self):
+        self.large_plan_fixture(8)
+        before = snapshot(self.root)
+        rule = "Review the draft before returning."
+        expected = self.capture_full_patch(rule, 20)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rule)
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            first = self.read_page(t)
+            self.next_page(t, first)
+            t.output = b""
+            t.send("r\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertIn(b"Paging restarts at page 1. Nothing written.", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(self.diff_blocks(t.output), [])
+            self.assertEqual(snapshot(self.root), before)
+
+            # Return to the *same* frozen plan, even if another editor changes
+            # a destination during review. That plan may not be approved later.
+            self.put("CLAUDE.md", "Externally edited while reviewing.\n")
+            changed = snapshot(self.root)
+            t.output = b""
+            t.send("YES\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(snapshot(self.root), changed)
+            t.output = b""
+            t.send("p\n")
+            self.assertEqual(self.read_page(t), first)
+            self.assertEqual(self.collect_remaining_pages(t, [first], changed), expected)
+
+            # Even on the last page, returning is not the Enter action that
+            # completes paging. The next confirmation requires full disclosure.
+            t.output = b""
+            t.send("MeNu\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(self.diff_blocks(t.output), [])
+            t.output = b""
+            t.send("a\n")
+            self.assertEqual(self.full_patch_payload(t, 20), expected)
+            self.assertEqual(snapshot(self.root), changed)
+            t.send("yes\n")
+            t.until("project changed since preview")
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), changed)
+
+    def test_paging_return_to_batch_menu_supports_undo_and_add_before_fresh_review(self):
+        original = self.large_plan_fixture(8)
+        before = snapshot(self.root)
+        first, discarded, second = "Keep this rule.", "Discard this rule.", "Add this rule."
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, first)
+            self.batch_review(t, 20, large=True)
+            self.add_batch_rule(t, discarded, 20, entries=2, large=True)
+            t.output = b""
+            t.send("p\n")
+            self.read_page(t)
+            t.output = b""
+            t.send("ReViEw\n")
+            t.until(self.UNDO_SUMMARY)
+            self.assertIn(self.UNDO_MENU, t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            self.undo_batch_rule(t, 20, 1, large=True)
+            self.add_batch_rule(t, second, 20, entries=2, large=True)
+            t.output = b""
+            t.send("p\n")
+            pages = [self.read_page(t)]
+            self.assertEqual(pages[0][0], 1)
+            payload = self.collect_remaining_pages(t, pages, before)
+            self.assertEqual(payload.splitlines().count(("+- " + first).encode()), 3)
+            self.assertEqual(payload.splitlines().count(("+- " + second).encode()), 3)
+            self.assertNotIn(discarded.encode(), payload)
+            self.finish_paging(t, 20, before)
+            self.confirm_batch(t, 20, before)
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_text(),
+                         original + f"- {first}\n- {second}\n")
+        self.assert_batch_rule_lines([first, second])
 
     def test_paging_frozen_source_and_destination_edits_abort_apply(self):
         for changed_path, changed_text in ((".skillstencil/skills/review-03.md", "Another editor changed the source.\n"),
@@ -1610,7 +1694,7 @@ class Wizard(unittest.TestCase):
             t.output = b""
             t.send("p\n")
             page = self.read_page(t)
-            self.assert_page_prompt_only(t, "u", before, "Use Enter, b, a, e or q.")
+            self.assert_page_prompt_only(t, "u", before, "Use Enter, b, a, r, e or q.")
             payload = self.collect_remaining_pages(t, [page], before)
             self.assertEqual(payload.splitlines().count(b"+- Remove last."), 3)
             self.finish_paging(t, 22, before)

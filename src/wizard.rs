@@ -405,15 +405,22 @@ enum SummaryChoice {
     Cancel,
 }
 
-// None means the optional pager could not buffer/index this preview. The
-// ordinary full preview remains available; no partial page counts as review.
+enum PageResult {
+    Unavailable,
+    ReturnToMenu,
+    Complete(SummaryChoice),
+}
+
+// The ordinary full preview remains available if the optional pager could
+// not buffer/index this preview. Returning to the summary discards the
+// paging position; no partial page counts as review or write consent.
 fn paged_preview(
     changes: &[&Target],
     input: &mut impl BufRead,
     out: &mut impl Write,
-) -> Result<Option<SummaryChoice>, String> {
+) -> Result<PageResult, String> {
     let Some((text, ends)) = capture_pages(changes)? else {
-        return Ok(None);
+        return Ok(PageResult::Unavailable);
     };
     let mut page = 0;
     loop {
@@ -452,17 +459,17 @@ fn paged_preview(
             show(
                 out,
                 format_args!(
-                    "\nPage review [Enter: {next}, b: back, a: all, e: edit, q: cancel]: "
+                    "\nPage review [Enter: {next}, b: back, a: all, r: review menu, e: edit, q: cancel]: "
                 ),
             )?;
             let Some(choice) = answer(input)? else {
-                return Ok(Some(SummaryChoice::Cancel));
+                return Ok(PageResult::Complete(SummaryChoice::Cancel));
             };
             match choice.to_ascii_lowercase().as_str() {
                 "" => {
                     if last {
                         // Enter is only a review action, not write consent.
-                        return Ok(Some(SummaryChoice::ReviewedPages));
+                        return Ok(PageResult::Complete(SummaryChoice::ReviewedPages));
                     }
                     page += 1;
                     break;
@@ -472,14 +479,17 @@ fn paged_preview(
                     break;
                 }
                 "b" | "back" => show(out, format_args!("Already at the first page.\n"))?,
-                "a" | "all" | "show all" => return Ok(Some(SummaryChoice::Reveal)),
-                "e" | "edit" => return Ok(Some(SummaryChoice::Edit)),
-                "q" | "quit" | "n" | "no" | "cancel" => return Ok(Some(SummaryChoice::Cancel)),
+                "a" | "all" | "show all" => return Ok(PageResult::Complete(SummaryChoice::Reveal)),
+                "r" | "review" | "menu" => return Ok(PageResult::ReturnToMenu),
+                "e" | "edit" => return Ok(PageResult::Complete(SummaryChoice::Edit)),
+                "q" | "quit" | "n" | "no" | "cancel" => {
+                    return Ok(PageResult::Complete(SummaryChoice::Cancel));
+                }
                 "y" | "yes" => show(
                     out,
                     format_args!("Finish paging with Enter, or show all diffs with a first.\n"),
                 )?,
-                _ => show(out, format_args!("Use Enter, b, a, e or q.\n"))?,
+                _ => show(out, format_args!("Use Enter, b, a, r, e or q.\n"))?,
             }
         }
     }
@@ -512,8 +522,16 @@ fn summary_choice(
         match choice.as_str() {
             "a" | "all" | "show all" => return Ok(SummaryChoice::Reveal),
             "p" | "page" | "pages" if paging_available => {
-                if let Some(choice) = paged_preview(changes, input, out)? {
-                    return Ok(choice);
+                match paged_preview(changes, input, out)? {
+                    PageResult::ReturnToMenu => {
+                        show(
+                            out,
+                            format_args!("Back to review menu. Paging restarts at page 1. Nothing written.\n"),
+                        )?;
+                        continue;
+                    }
+                    PageResult::Complete(choice) => return Ok(choice),
+                    PageResult::Unavailable => {}
                 }
                 paging_available = false;
                 show(
