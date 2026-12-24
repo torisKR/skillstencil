@@ -12,7 +12,7 @@ use std::{
 const EMPTY_CATALOG: &str = "# id<TAB>description; only explicitly listed skills are rendered.\n";
 const MAX_DRAFT_RULES: usize = 64;
 const MAX_DRAFT_BYTES: usize = 16 * 1024;
-const UNDO_MENU: &str = "Undo last draft: type u, Enter.\n";
+const UNDO_MENU: &str = "Undo last draft: type u, Enter.\nRemove entry: u N; list: u ?.\n";
 
 // Require a complete line. EOF (even after a partial "yes") is not consent.
 fn answer(input: &mut impl BufRead) -> Result<Option<String>, String> {
@@ -152,16 +152,24 @@ pub fn run(root: &Path, mut input: impl BufRead, mut out: impl Write) -> Result<
         pending_additional = false;
         match review_rule(root, rules, plan, &mut input, &mut out)? {
             Review::Finished => return Ok(0),
-            Review::Undo => {
+            Review::Undo(index) => {
                 // The review menus only expose undo for multiple accepted
                 // entries. Rebuild from current project files on the next
                 // loop, never reuse an earlier approved/disclosed plan.
-                debug_assert!(rules.len() > 1);
-                rules.pop();
-                show(
-                    &mut out,
-                    format_args!("Last draft entry discarded. Nothing written.\n"),
-                )?;
+                debug_assert!(rules.len() > 1 && index < rules.len());
+                let last = index + 1 == rules.len();
+                rules.remove(index);
+                if last {
+                    show(
+                        &mut out,
+                        format_args!("Last draft entry discarded. Nothing written.\n"),
+                    )?;
+                } else {
+                    show(
+                        &mut out,
+                        format_args!("Draft entry {} discarded. Nothing written.\n", index + 1),
+                    )?;
+                }
             }
             Review::Edit => {
                 let discarded = if rules.len() > 1 {
@@ -228,7 +236,7 @@ enum Review {
     Finished,
     Edit,
     More(String),
-    Undo,
+    Undo(usize),
 }
 
 // Both the first preview and the file viewer must show the same frozen plan.
@@ -400,7 +408,7 @@ enum SummaryChoice {
     Reveal,
     ReviewedPages,
     More,
-    Undo,
+    Undo(usize),
     Edit,
     Cancel,
 }
@@ -519,14 +527,78 @@ fn paged_preview(
     }
 }
 
+enum UndoAction {
+    NotUndo,
+    Handled,
+    Remove(usize),
+}
+
+// Only review menus interpret u/undo. Draft input remains literal text, and
+// the raw draft numbering is independent of the changed-file numbering.
+fn review_undo(choice: &str, draft: &[String], out: &mut impl Write) -> Result<UndoAction, String> {
+    let mut words = choice.splitn(2, char::is_whitespace);
+    let command = words.next().unwrap_or_default();
+    if !(command.eq_ignore_ascii_case("u") || command.eq_ignore_ascii_case("undo")) {
+        return Ok(UndoAction::NotUndo);
+    }
+    let argument = words.next().unwrap_or_default().trim();
+    if argument.is_empty() {
+        // Preserve ordinary undo and its existing minimum-entry behavior.
+        return Ok(if draft.len() > 1 {
+            UndoAction::Remove(draft.len() - 1)
+        } else {
+            UndoAction::NotUndo
+        });
+    }
+    if draft.len() <= 1 {
+        show(
+            out,
+            format_args!("Need multiple draft entries to remove one. Nothing written.\n"),
+        )?;
+        return Ok(UndoAction::Handled);
+    }
+    if argument == "?" || argument.eq_ignore_ascii_case("list") {
+        show(out, format_args!("\nDraft entry numbers (not files):\n"))?;
+        for (index, rule) in draft.iter().enumerate() {
+            writeln!(out, "{}. {rule}", index + 1).map_err(|e| e.to_string())?;
+        }
+        show(
+            out,
+            format_args!("u N removes that draft entry.\nNothing written.\n"),
+        )?;
+        return Ok(UndoAction::Handled);
+    }
+    // Use positive decimal digits only, not changed-file IDs, ranges, or
+    // signed numbers. An invalid index stays at the current review menu.
+    if argument.bytes().all(|byte| byte.is_ascii_digit()) {
+        if let Some(index) = argument
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .filter(|&index| index < draft.len())
+        {
+            return Ok(UndoAction::Remove(index));
+        }
+    }
+    show(
+        out,
+        format_args!(
+            "Choose draft entry 1-{} (not files). Nothing written.\n",
+            draft.len()
+        ),
+    )?;
+    Ok(UndoAction::Handled)
+}
+
 // There is deliberately no write action here. A large summary is not the
 // actual patch, even when the user has inspected selected files.
 fn summary_choice(
     changes: &[&Target],
-    can_undo: bool,
+    draft: &[String],
     input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<SummaryChoice, String> {
+    let can_undo = draft.len() > 1;
     let mut paging_available = true;
     let undo = if can_undo { UNDO_MENU } else { "" };
     loop {
@@ -543,6 +615,11 @@ fn summary_choice(
             ),
         )?;
         let choice = answer(input)?.unwrap_or_default();
+        match review_undo(&choice, draft, out)? {
+            UndoAction::Remove(index) => return Ok(SummaryChoice::Undo(index)),
+            UndoAction::Handled => continue,
+            UndoAction::NotUndo => {}
+        }
         if let Some(filter) = view_filter(&choice) {
             if !view_files(changes, filter, input, out)? {
                 return Ok(SummaryChoice::Cancel);
@@ -570,7 +647,6 @@ fn summary_choice(
                 )?;
             }
             "m" | "more" => return Ok(SummaryChoice::More),
-            "u" | "undo" if can_undo => return Ok(SummaryChoice::Undo),
             "e" | "edit" => return Ok(SummaryChoice::Edit),
             "y" | "yes" => {
                 show(out, format_args!("Show all diffs with a first.\n"))?;
@@ -646,12 +722,18 @@ fn view_files(
     }
 }
 
+enum WriteChoice {
+    Answer(Option<String>),
+    Undo(usize),
+}
+
 fn write_choice(
     changes: &[&Target],
-    can_undo: bool,
+    draft: &[String],
     input: &mut impl BufRead,
     out: &mut impl Write,
-) -> Result<Option<String>, String> {
+) -> Result<WriteChoice, String> {
+    let can_undo = draft.len() > 1;
     let count = changes.len();
     let files = if count == 1 { "file" } else { "files" };
     let undo = if can_undo { UNDO_MENU } else { "" };
@@ -663,11 +745,18 @@ fn write_choice(
             ),
         )?;
         let choice = answer(input)?;
+        if let Some(ref choice) = choice {
+            match review_undo(choice, draft, out)? {
+                UndoAction::Remove(index) => return Ok(WriteChoice::Undo(index)),
+                UndoAction::Handled => continue,
+                UndoAction::NotUndo => {}
+            }
+        }
         let Some(filter) = choice.as_deref().and_then(view_filter) else {
-            return Ok(choice);
+            return Ok(WriteChoice::Answer(choice));
         };
         if !view_files(changes, filter, input, out)? {
-            return Ok(None);
+            return Ok(WriteChoice::Answer(None));
         }
     }
 }
@@ -742,8 +831,8 @@ fn review_rule(
             format_args!("Large preview: summary only.\nCreate: {creates}  Update: {updates}\n"),
         )?;
         review_notes(root, &plan, &changes, &mut out)?;
-        match summary_choice(&changes, can_undo, &mut input, &mut out)? {
-            SummaryChoice::Undo => return Ok(Review::Undo),
+        match summary_choice(&changes, draft, &mut input, &mut out)? {
+            SummaryChoice::Undo(index) => return Ok(Review::Undo(index)),
             SummaryChoice::More => return Ok(Review::More(plan[0].new.clone())),
             SummaryChoice::Edit => return Ok(Review::Edit),
             SummaryChoice::Cancel => {
@@ -771,10 +860,10 @@ fn review_rule(
         }
     }
     review_notes(root, &plan, &changes, &mut out)?;
-    let choice = write_choice(&changes, can_undo, &mut input, &mut out)?.unwrap_or_default();
-    if can_undo && (choice.eq_ignore_ascii_case("u") || choice.eq_ignore_ascii_case("undo")) {
-        return Ok(Review::Undo);
-    }
+    let choice = match write_choice(&changes, draft, &mut input, &mut out)? {
+        WriteChoice::Undo(index) => return Ok(Review::Undo(index)),
+        WriteChoice::Answer(choice) => choice.unwrap_or_default(),
+    };
     if choice.eq_ignore_ascii_case("m") || choice.eq_ignore_ascii_case("more") {
         // Rebuilding and reviewing the whole plan also invalidates any
         // previous full or paged disclosure before a later write answer.

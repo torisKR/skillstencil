@@ -2041,6 +2041,204 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.assertEqual(snapshot(self.root), after)
 
+    def test_numbered_draft_removal_lists_raw_order_and_preserves_plain_undo(self):
+        before = snapshot(self.root)
+        raw = ["Keep first.", "- Keep first.", "Mistaken third.",
+               "Keep fourth.", "Keep fifth.", "Keep sixth.", "Keep seventh.", "Keep eighth."]
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, raw[0])
+            self.batch_review(t, 5)
+            for index, rule in enumerate(raw[1:], 2):
+                self.add_batch_rule(t, rule, 5, entries=index)
+            expected_before = self.diff_blocks(t.output)
+            self.assertEqual(snapshot(self.root), before)
+            self.assertIn(b"Remove entry: u N; list: u ?.", t.output)
+
+            def listed_entries(t):
+                return [row for row in t.output.splitlines()
+                        if row.partition(b". ")[0].isdigit()]
+
+            for command in ("u ?", "UNDO list"):
+                t.output = b""
+                t.send(command + "\n")
+                t.until("Write 5 files? [y/N]")
+                self.assertIn(b"Draft entry numbers (not files):", t.output)
+                self.assertEqual(listed_entries(t),
+                                 [f"{i}. {entry}".encode() for i, entry in enumerate(raw, 1)])
+                self.assertEqual(self.diff_blocks(t.output), [])
+                self.assertEqual(snapshot(self.root), before)
+
+            for command in ("u 0", "u 9", "u -1", "u +3", "u 3.0", "u 3 4",
+                            "u ３", "u 999999999999999999999999999999", "u no"):
+                t.output = b""
+                t.send(command + "\n")
+                t.until("Write 5 files? [y/N]")
+                self.assertIn(b"Choose draft entry 1-8 (not files). Nothing written.", t.output)
+                self.assertNotIn(b"discarded", t.output)
+                self.assertEqual(self.diff_blocks(t.output), [])
+                self.assertEqual(snapshot(self.root), before)
+
+            # Leading zero is still decimal; the raw duplicate counts as an
+            # entry, not an extra rendered rule. Remove only its intended index.
+            t.output = b""
+            t.send("  UnDo \t 003  \n")
+            self.batch_review(t, 5, entries=7)
+            self.assertIn(b"Draft entry 3 discarded. Nothing written.", t.output)
+            self.assertNotIn(b"+- Mistaken third.", t.output)
+            self.assertIn(b"+- Keep eighth.", t.output)
+            self.assertNotEqual(self.diff_blocks(t.output), expected_before)
+            self.assertEqual(snapshot(self.root), before)
+            raw.pop(2)
+            t.output = b""
+            t.send("u ?\n")
+            t.until("Write 5 files? [y/N]")
+            self.assertEqual(listed_entries(t),
+                             [f"{i}. {entry}".encode() for i, entry in enumerate(raw, 1)])
+            t.output = b""
+            t.send("u 2\n")
+            self.batch_review(t, 5, entries=6)
+            self.assertIn(b"Draft entry 2 discarded. Nothing written.", t.output)
+            raw.pop(1)
+            self.assertEqual(t.output.splitlines().count(b"+- Keep first."), 3)
+            self.assertEqual(snapshot(self.root), before)
+            self.undo_batch_rule(t, 5, 5)  # Plain u and last-entry text unchanged.
+            raw.pop()
+            self.add_batch_rule(t, "u 2", 5, entries=6)
+            raw.append("u 2")
+            self.add_batch_rule(t, "u ?", 5, entries=7)
+            raw.append("u ?")
+            self.confirm_batch(t, 5, before)
+        self.assert_batch_rule_lines(raw)
+
+    def test_explicit_numbered_undo_at_minimum_never_cancels_or_writes(self):
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "Keep only this rule.")
+            self.batch_review(t, 5)
+            self.assertNotIn(b"Remove entry: u N; list: u ?.", t.output)
+            prior = self.diff_blocks(t.output)
+            for command in ("u 1", "u ?", "undo 0"):
+                t.output = b""
+                t.send(command + "\n")
+                t.until("Write 5 files? [y/N]")
+                self.assertIn(b"Need multiple draft entries to remove one. Nothing written.", t.output)
+                self.assertNotIn(b"Cancelled.", t.output)
+                self.assertEqual(self.diff_blocks(t.output), [])
+                self.assertEqual(snapshot(self.root), before)
+            # The prior full disclosure remains the same when no action applied.
+            self.assertTrue(prior)
+            self.confirm_batch(t, 5, before)
+        self.assert_batch_rule_lines(["Keep only this rule."])
+
+    def test_numbered_draft_removal_from_large_menus_invalidates_disclosure(self):
+        self.large_plan_fixture(8)
+        before = snapshot(self.root)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "First rule.")
+            self.batch_review(t, 20, large=True)
+            self.add_batch_rule(t, "Remove second.", 20, entries=2, large=True)
+            self.add_batch_rule(t, "Remove third later.", 20, entries=3, large=True)
+            self.add_batch_rule(t, "Keep fourth.", 20, entries=4, large=True)
+
+            t.output = b""
+            t.send("p\n")
+            page = self.read_page(t)
+            self.assert_page_prompt_only(t, "u 2", before)
+            t.output = b""
+            t.send("r\n")
+            t.until(self.UNDO_SUMMARY)
+            t.output = b""
+            t.send("v review-03\n")
+            t.until("File number (Enter: back):")
+            t.output = b""
+            t.send("u 2\n")
+            t.until("File number (Enter: back):")
+            self.assertIn(b"Choose a listed file number.", t.output)
+            self.assertNotIn(b"discarded", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("\n")
+            t.until(self.UNDO_SUMMARY)
+
+            t.output = b""
+            t.send("u 20\n")  # A listed changed-file number is not a draft index.
+            t.until(self.UNDO_SUMMARY)
+            self.assertIn(b"Choose draft entry 1-4 (not files).", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("u ?\n")
+            t.until(self.UNDO_SUMMARY)
+            self.assertIn(b"2. Remove second.", t.output)
+            self.assertIn(b"3. Remove third later.", t.output)
+            self.assertNotIn(b".skillstencil/rules.md", t.output)
+            t.output = b""
+            t.send("u 2\n")
+            self.batch_review(t, 20, entries=3, large=True)
+            self.assertIn(b"Draft entry 2 discarded.", t.output)
+            t.output = b""
+            t.send("yes\n")
+            t.until(self.UNDO_SUMMARY)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+
+            t.output = b""
+            t.send("p\n")
+            pages = [self.read_page(t)]
+            payload = self.collect_remaining_pages(t, pages, before)
+            self.assertNotIn(b"+- Remove second.", payload)
+            self.assertIn(b"+- Remove third later.", payload)
+            self.assertIn(b"+- Keep fourth.", payload)
+            self.finish_paging(t, 20, before)
+            t.output = b""
+            t.send("undo 2\n")
+            self.batch_review(t, 20, entries=2, large=True)
+            self.assertIn(b"Draft entry 2 discarded.", t.output)
+            t.output = b""
+            t.send("yes\n")
+            t.until(self.UNDO_SUMMARY)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("a\n")
+            payload = self.full_patch_payload(t, 20)
+            self.assertNotIn(b"+- Remove second.", payload)
+            self.assertNotIn(b"+- Remove third later.", payload)
+            self.assertIn(b"+- First rule.", payload)
+            self.assertIn(b"+- Keep fourth.", payload)
+            self.put(".skillstencil/skills/review-03.md", "External source changed during review.\n")
+            changed = snapshot(self.root)
+            t.output = b""
+            t.send("u ?\n")
+            t.until("Write 20 files? [y/N]")
+            self.assertIn(b"1. First rule.", t.output)
+            self.assertIn(b"2. Keep fourth.", t.output)
+            self.assertEqual(snapshot(self.root), changed)
+            t.send("yes\n")
+            t.until("project changed since preview")
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), changed)
+
+    def test_numbered_draft_removal_frees_raw_entry_and_byte_caps(self):
+        for count, rule in ((64, "Repeated raw rule."), (32, "한" * 170 + "XY")):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                before = snapshot(self.root)
+                with Terminal(self.root, size=(24, 80)) as t:
+                    self.start(t, rule)
+                    self.batch_review(t, 5)
+                    for i in range(2, count + 1):
+                        self.add_batch_rule(t, rule, 5, entries=i)
+                    self.add_batch_rule(t, "Rejected at cap.", 5, entries=count, message=self.BATCH_LIMIT)
+                    t.output = b""
+                    t.send(f"u {count//2}\n")
+                    self.batch_review(t, 5, entries=count - 1)
+                    self.assertIn(f"Draft entry {count//2} discarded.".encode(), t.output)
+                    self.assertEqual(snapshot(self.root), before)
+                    self.add_batch_rule(t, "Accepted after indexed undo.", 5, entries=count)
+                    self.assertNotIn(self.BATCH_LIMIT.encode(), t.output)
+                    self.confirm_batch(t, 5, before)
+                self.assert_batch_rule_lines([rule, "Accepted after indexed undo."])
+
     def test_undo_batch_frees_entry_and_utf8_byte_limits(self):
         for count, rule in ((64, "A repeated rule."), (32, "한" * 170 + "XY")):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
