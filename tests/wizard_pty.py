@@ -407,7 +407,7 @@ class Wizard(unittest.TestCase):
                 t.output = b""
                 t.send("\n")
                 t.until("Write 5 files? [y/N]")
-                self.assertIn(b"View files: type v, then Enter.", t.output)
+                self.assertIn(b"View files: v; find: v TEXT.", t.output)
                 t.send("\n")
                 t.until("Cancelled. Nothing written.")
                 t.exit()
@@ -487,6 +487,161 @@ class Wizard(unittest.TestCase):
             t.until("Cancelled. Nothing written.")
             t.exit()
         self.assertEqual(snapshot(self.root), before)
+
+    def test_direct_filter_from_large_review_menus_preserves_numbers_and_consent(self):
+        original = self.large_plan_fixture(64)
+        before = snapshot(self.root)
+        rule = "Review the exact generated patch."
+        expected = self.capture_full_patch(rule, 132)
+        blocks = self.diff_blocks(expected)
+        numbered = [f"{i}. ".encode() + block[0].split(b"  ", 1)[1]
+                    for i, block in enumerate(blocks, 1)]
+        desired = [row for row in numbered if b"/review-31/" in row]
+        self.assertEqual(len(numbered), 132)
+        self.assertEqual(len(desired), 2)
+
+        def shown_files(t):
+            return [row for row in t.output.splitlines()
+                    if row.partition(b". ")[0].isdigit()]
+
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rule)
+            t.until(self.PAGING_SUMMARY)
+            self.assertIn(b"View files: v; find: v TEXT.", t.output)
+            for command, wanted in (
+                ("V   ReViEw-31", desired),
+                (r"VIEW .AGENTS\skills\review-31", desired[:1]),
+                ("v nonexistent", []),
+                ("v yes", []),
+            ):
+                t.output = b""
+                t.send(command + "\n")
+                t.until("File number (Enter: back):")
+                self.assertIn(b"Matching paths (same numbers):", t.output)
+                self.assertNotIn(b"Read-only file review:", t.output)
+                self.assertEqual(shown_files(t), wanted)
+                self.assertNotIn(b"[y/N]", t.output)
+                self.assertEqual(snapshot(self.root), before)
+                if not wanted:
+                    self.assertIn(b"No matching paths.", t.output)
+                    # A failed direct filter stays in read-only review; refine it.
+                    t.output = b""
+                    t.send("f REVIEW-31\n")
+                    t.until("File number (Enter: back):")
+                    self.assertEqual(shown_files(t), desired)
+                t.output = b""
+                t.send("yes\n")
+                t.until("Choose a listed file number.")
+                t.until("File number (Enter: back):")
+                self.assertEqual(snapshot(self.root), before)
+                self.assertNotIn(b"[y/N]", t.output)
+                t.output = b""
+                t.send("\n")
+                t.until(self.PAGING_SUMMARY)
+                self.assertNotIn(b"[y/N]", t.output)
+
+            # Filtering is not full disclosure, even after inspecting a file.
+            t.output = b""
+            t.send("yes\n")
+            t.until(self.PAGING_SUMMARY)
+            self.assertIn(b"Show all diffs with a first.", t.output)
+            self.assertEqual(snapshot(self.root), before)
+
+            t.output = b""
+            t.send("a\n")
+            self.assertEqual(self.full_patch_payload(t, 132), expected)
+            t.output = b""
+            t.send("view review-31\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual(shown_files(t), desired)
+            index = int(desired[1].partition(b". ")[0])
+            t.output = b""
+            t.send(f"{index}\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual(self.diff_blocks(t.output), [blocks[index - 1]])
+            self.assertEqual(snapshot(self.root), before)
+            t.output = b""
+            t.send("l\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual(shown_files(t), numbered)
+            t.output = b""
+            t.send("\n")
+            t.until("Write 132 files? [y/N]")
+            self.assertEqual(snapshot(self.root), before)
+            t.send("yes\n")
+            t.until("Applied 132 file change(s).")
+            t.exit()
+        self.assertEqual((self.root / ".skillstencil/rules.md").read_text(),
+                         original + f"- {rule}\n")
+        self.command("doctor")
+
+    def test_direct_filter_from_small_write_menu_keeps_plain_view_and_eof(self):
+        for command, selected in (("v AGENTS.md", [b"3. AGENTS.md"]),
+                                  ("view nonexistent", [])):
+            with self.subTest(command=command), Terminal(self.root, size=(12, 32)) as t:
+                self.preview(t, "Review the tested platforms.")
+                self.assertIn(b"View files: v; find: v TEXT.", t.output)
+                t.output = b""
+                t.send(command + "\n")
+                t.until("File number (Enter: back):")
+                self.assertEqual([row for row in t.output.splitlines()
+                                  if row.partition(b". ")[0].isdigit()], selected)
+                self.assertEqual(snapshot(self.root), {})
+                t.output = b""
+                t.send("\n")
+                t.until("Write 5 files? [y/N]")
+                t.output = b""
+                # An empty optional query remains ordinary v, not cancellation.
+                t.send("VIEW   \n")
+                t.until("File number (Enter: back):")
+                self.assertIn(b"Read-only file review:", t.output)
+                self.assertEqual(len([row for row in t.output.splitlines()
+                                      if row.partition(b". ")[0].isdigit()]), 5)
+                t.send("\x04")
+                t.until("Cancelled. Nothing written.")
+                t.exit()
+            self.assertEqual(snapshot(self.root), {})
+
+    def test_direct_filter_after_page_return_preserves_frozen_plan(self):
+        self.large_plan_fixture(8)
+        before = snapshot(self.root)
+        rule = "Review the frozen file plan."
+        expected = self.capture_full_patch(rule, 20)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, rule)
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            self.read_page(t)
+            t.output = b""
+            t.send("r\n")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("v review-03\n")
+            t.until("File number (Enter: back):")
+            selected = [row for row in t.output.splitlines()
+                        if row.partition(b". ")[0].isdigit()]
+            self.assertEqual(len(selected), 2)
+            self.assertEqual(snapshot(self.root), before)
+            self.put(".skillstencil/skills/review-03.md", "External editor changed this source.\n")
+            changed = snapshot(self.root)
+            index = int(selected[0].partition(b". ")[0])
+            t.output = b""
+            t.send(f"{index}\n")
+            t.until("File number (Enter: back):")
+            self.assertEqual(self.diff_blocks(t.output), [self.diff_blocks(expected)[index - 1]])
+            self.assertNotIn(b"External editor changed this source.", t.output)
+            self.assertEqual(snapshot(self.root), changed)
+            t.output = b""
+            t.send("\n")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("a\n")
+            self.assertEqual(self.full_patch_payload(t, 20), expected)
+            t.send("yes\n")
+            t.until("project changed since preview")
+            t.exit(2)
+        self.assertEqual(snapshot(self.root), changed)
 
     def test_find_then_back_requires_top_level_write_confirmation(self):
         rule = "List the checked platforms."
@@ -840,7 +995,7 @@ class Wizard(unittest.TestCase):
         output = t.output.replace(b"\r\n", b"\n")
         opening = f"Full preview: {count} file change(s). Nothing written.\n".encode()
         start = output.index(opening) + len(opening)
-        end = output.index(b"\nView files: type v, then Enter.", start)
+        end = output.index(b"\nView files: v; find: v TEXT.", start)
         return output[start:end]
 
     def capture_full_patch(self, rule, count):
