@@ -96,6 +96,41 @@ class MarkdownRender(unittest.TestCase):
         for tag in ("pre", "script", "style", "textarea"):
             self.assertEqual(rendered_rule_count(f"<{tag}><ul><li>{RULE}</li></ul></{tag}>"), 0)
 
+    def test_trailing_whitespace_preview_explains_real_markdown_break_changes(self):
+        for whitespace in ("  ", "\t"):
+            with self.subTest(whitespace=whitespace), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                self.put(".skillstencil/rules.md", f"Run tests.{whitespace}\nRecord results.\n")
+                self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+                self.command("sync", "--apply")
+
+                def assert_break(expected):
+                    for path in TARGETS:
+                        for fmt in FORMATS:
+                            html = subprocess.run(
+                                ["pandoc", "--from", fmt, "--to", "html5", "--wrap=none"],
+                                input=(self.root / path).read_bytes(), capture_output=True,
+                                timeout=10, check=True,
+                            ).stdout.decode("utf-8")
+                            self.assertEqual("<br" in html, expected, (fmt, path, html))
+
+                assert_break(True)
+                self.put(".skillstencil/rules.md", "Run tests.\nRecord results.\n")
+                before = snapshot(self.root)
+                note = b"  (trailing spaces: 2)" if whitespace == "  " else b"  (trailing tabs: 1)"
+                with Terminal(self.root) as t:
+                    t.until("Rule (one line")
+                    t.send("\n")
+                    t.until("[y/N]")
+                    self.assertEqual(t.output.count(note), 2)
+                    self.assertEqual(snapshot(self.root), before)
+                    assert_break(True)
+                    t.send("y\n")
+                    t.until("Applied 2 file change(s)")
+                    t.exit()
+                assert_break(False)
+                self.command("doctor")
+
     def test_existing_root_rule_after_numbered_prose_is_not_duplicated(self):
         for prefix in (
             "Intro prose.\n2. Not a list.\n   - ",

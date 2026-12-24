@@ -176,16 +176,30 @@ fn diff_hunk(out: &mut impl Write, line: usize, old: &[&str], new: &[&str]) -> i
             .any(|line| line.ends_with('\n') && !line.ends_with("\r\n"));
     for (prefix, lines) in [('-', old), ('+', new)] {
         for line in lines {
-            writeln!(
-                out,
-                "{prefix}{}",
-                line.trim_end_matches('\n').trim_end_matches('\r')
-            )?;
+            let body = line.trim_end_matches('\n').trim_end_matches('\r');
+            writeln!(out, "{prefix}{body}")?;
             if !line.ends_with('\n') {
                 writeln!(out, "  (no final newline)")?;
             } else if mixed_endings {
                 let eol = if line.ends_with("\r\n") { "CRLF" } else { "LF" };
                 writeln!(out, "  (line ending: {eol})")?;
+            }
+            // Trailing spaces and tabs may change Markdown rendering even
+            // though the terminal makes them nearly invisible. Keep the raw
+            // diff text and show their counts on a separate review-only row.
+            let (mut spaces, mut tabs) = (0, 0);
+            for byte in body.bytes().rev() {
+                match byte {
+                    b' ' => spaces += 1,
+                    b'\t' => tabs += 1,
+                    _ => break,
+                }
+            }
+            match (spaces, tabs) {
+                (0, 0) => (),
+                (_, 0) => writeln!(out, "  (trailing spaces: {spaces})")?,
+                (0, _) => writeln!(out, "  (trailing tabs: {tabs})")?,
+                _ => writeln!(out, "  (trailing spaces: {spaces}, tabs: {tabs})")?,
             }
         }
     }
@@ -533,7 +547,7 @@ mod diff_tests {
             (
                 "\u{feff}한글  \r\nlast\t",
                 "\u{feff}한글  \nlast\t\r\n",
-                "  @@ from line 1 @@\n-\u{feff}한글  \n  (line ending: CRLF)\n-last\t\n  (no final newline)\n+\u{feff}한글  \n  (line ending: LF)\n+last\t\n  (line ending: CRLF)\n",
+                "  @@ from line 1 @@\n-\u{feff}한글  \n  (line ending: CRLF)\n  (trailing spaces: 2)\n-last\t\n  (no final newline)\n  (trailing tabs: 1)\n+\u{feff}한글  \n  (line ending: LF)\n  (trailing spaces: 2)\n+last\t\n  (line ending: CRLF)\n  (trailing tabs: 1)\n",
             ),
             (
                 "old\r\n",
@@ -550,6 +564,51 @@ mod diff_tests {
             diff(&mut out, old, new).unwrap();
             assert_eq!(String::from_utf8(out).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn trailing_whitespace_counts_are_visible_in_changed_rows_only() {
+        for (old, new, expected) in [
+            (
+                "keep  \nRun tests.  \nRecord results.\n",
+                "keep  \nRun tests.\nRecord results.\n",
+                "  @@ from line 2 @@\n-Run tests.  \n  (trailing spaces: 2)\n+Run tests.\n",
+            ),
+            (
+                "\tword and  text\t",
+                "\tword and  text \t \r\n",
+                "  @@ from line 1 @@\n-\tword and  text\t\n  (no final newline)\n  (trailing tabs: 1)\n+\tword and  text \t \n  (trailing spaces: 2, tabs: 1)\n",
+            ),
+            (
+                "a\tb\n", "  c  d\n",
+                "  @@ from line 1 @@\n-a\tb\n+  c  d\n",
+            ),
+            (
+                "x \t\n", "x\t \n",
+                "  @@ from line 1 @@\n-x \t\n  (trailing spaces: 1, tabs: 1)\n+x\t \n  (trailing spaces: 1, tabs: 1)\n",
+            ),
+            (
+                " \t\n", "\n",
+                "  @@ from line 1 @@\n- \t\n  (trailing spaces: 1, tabs: 1)\n+\n",
+            ),
+        ] {
+            let mut out = Vec::new();
+            diff(&mut out, old, new).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
+
+        // Count even a long trailing suffix without an extra byte per space
+        // or tab, and preserve the exact raw diff row.
+        let suffix = " \t".repeat(32 * 1024);
+        let old = format!("x{suffix}\n");
+        let mut out = Vec::new();
+        diff(&mut out, &old, "x\n").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!(
+                "  @@ from line 1 @@\n-x{suffix}\n  (trailing spaces: 32768, tabs: 32768)\n+x\n"
+            )
+        );
     }
 
     #[test]
