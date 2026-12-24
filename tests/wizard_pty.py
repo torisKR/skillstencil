@@ -876,7 +876,7 @@ class Wizard(unittest.TestCase):
         if index == 1:
             self.assertFalse(previous)
         verb = b"finish" if index == count else b"next"
-        menu = b"\nPage review [Enter: " + verb + b", b: back, a: all, r: review menu, e: edit, q: cancel]:"
+        menu = b"\nPage review [Enter: " + verb + b", b: back, g N: seen, a: all, r: review menu, e: edit, q: cancel]:"
         framing = (b"" if payload.endswith(b"\n") else b"\n") + menu
         self.assertTrue(output[h.end() + length:].startswith(framing), output[-300:])
         self.assertNotIn(b"[y/N]", output)
@@ -991,6 +991,110 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.assertEqual((self.root / ".skillstencil/rules.md").read_text(), original + f"\n- {rule}\n")
         self.command("doctor")
+
+    def test_paging_jump_revisits_only_seen_pages_and_preserves_exact_patch(self):
+        self.large_plan_fixture(8)
+        self.command("sync", "--apply")
+        index = self.root / ".skillstencil/generated.tsv"
+        index.write_bytes(index.read_bytes().replace(b"review-07\n", b"review-07\r\n"))
+        for number in range(8):
+            self.put(f".skillstencil/skills/review-{number:02}.md", "Run tests.  \nRecord results.\t\n")
+        before = snapshot(self.root)
+        expected = self.capture_full_patch("", 17)
+        self.assertIn(b"  (line ending: CRLF)\n", expected)
+        self.assertIn(b"  (trailing spaces: 2)\n", expected)
+        self.assertIn(b"  (trailing tabs: 1)\n", expected)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            first = self.read_page(t)
+            self.assertGreater(first[1], 3)
+            for invalid in ("g", "go", "g 0", "g 2", "go 999999999999999999999999",
+                            "g -1", "g +1", "g １", "g 1.0", "g 1 extra", "g 1 2"):
+                with self.subTest(invalid=invalid):
+                    self.assert_page_prompt_only(t, invalid, before, "Choose a seen page with g 1 through g 1.")
+            second = self.next_page(t, first)
+            third = self.next_page(t, second)
+            # Optional aliases/whitespace and leading zeros are treated as
+            # decimal page numbers, never as consent or a new future page.
+            for choice, wanted in (("  G\t001  ", first), ("go 3", third), ("g 2", second)):
+                t.output = b""
+                t.send(choice + "\n")
+                self.assertEqual(self.read_page(t), wanted)
+                self.assertEqual(snapshot(self.root), before)
+            self.assert_page_prompt_only(t, "g 4", before, "Choose a seen page with g 1 through g 3.")
+            self.assert_page_prompt_only(t, "y", before, "Finish paging with Enter")
+            t.output = b""
+            t.send("g 3\n")
+            self.assertEqual(self.read_page(t), third)
+            pages = [first, second, third]
+            self.assertEqual(self.collect_remaining_pages(t, pages, before), expected)
+            last = pages[-1]
+            # Revisiting the first and already-seen last page is not a
+            # write answer, even after the complete patch was disclosed.
+            for number, wanted in ((1, first), (last[0], last)):
+                t.output = b""
+                t.send(f"g {number}\n")
+                self.assertEqual(self.read_page(t), wanted)
+                self.assertEqual(snapshot(self.root), before)
+            self.assert_page_prompt_only(t, "YES", before, "Finish paging with Enter")
+            self.finish_paging(t, 17, before)
+            t.send("yes\n")
+            t.until("Applied 17 file change(s).")
+            t.exit()
+        self.command("doctor")
+
+    def test_paging_jump_return_resets_seen_range_stale_plan_and_cancel(self):
+        rule = "Review a frozen draft after returning."
+        for stale in (False, True):
+            with self.subTest(stale=stale), tempfile.TemporaryDirectory() as tmp:
+                self.root = Path(tmp).resolve()
+                self.large_plan_fixture(8)
+                before = snapshot(self.root)
+                expected = self.capture_full_patch(rule, 20)
+                with Terminal(self.root, size=(12, 32)) as t:
+                    self.start(t, rule)
+                    t.until(self.PAGING_SUMMARY)
+                    t.output = b""
+                    t.send("p\n")
+                    first = self.read_page(t)
+                    second = self.next_page(t, first)
+                    third = self.next_page(t, second)
+                    t.output = b""
+                    t.send("g 1\n")
+                    self.assertEqual(self.read_page(t), first)
+                    t.output = b""
+                    t.send("r\n")
+                    t.until(self.PAGING_SUMMARY)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    self.assertEqual(snapshot(self.root), before)
+                    if stale:
+                        self.put(".skillstencil/skills/review-03.md", "Owner changed this source.\n")
+                        before = snapshot(self.root)
+                    t.output = b""
+                    t.send("p\n")
+                    self.assertEqual(self.read_page(t), first)
+                    self.assert_page_prompt_only(t, "g 3", before, "Choose a seen page with g 1 through g 1.")
+                    self.assertEqual(self.next_page(t, first), second)
+                    self.assertEqual(self.next_page(t, second), third)
+                    for number, wanted in ((1, first), (3, third)):
+                        t.output = b""
+                        t.send(f"g {number}\n")
+                        self.assertEqual(self.read_page(t), wanted)
+                        self.assertEqual(snapshot(self.root), before)
+                    if stale:
+                        self.assertEqual(self.collect_remaining_pages(t, [first, second, third], before), expected)
+                        self.finish_paging(t, 20, before)
+                        t.send("yes\n")
+                        t.until("project changed since preview")
+                        t.exit(2)
+                    else:
+                        t.send("q\n")
+                        t.until("Cancelled. Nothing written.")
+                        t.exit()
+                self.assertEqual(snapshot(self.root), before)
 
     def test_paging_preserves_mixed_line_ending_annotations(self):
         self.large_plan_fixture(8)
@@ -1828,7 +1932,7 @@ class Wizard(unittest.TestCase):
             t.output = b""
             t.send("p\n")
             page = self.read_page(t)
-            self.assert_page_prompt_only(t, "u", before, "Use Enter, b, a, r, e or q.")
+            self.assert_page_prompt_only(t, "u", before, "Use Enter, b, g N, a, r, e or q.")
             payload = self.collect_remaining_pages(t, [page], before)
             self.assertEqual(payload.splitlines().count(b"+- Remove last."), 3)
             self.finish_paging(t, 22, before)

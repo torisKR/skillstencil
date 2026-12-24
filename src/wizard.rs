@@ -423,6 +423,9 @@ fn paged_preview(
         return Ok(PageResult::Unavailable);
     };
     let mut page = 0;
+    // Enter is the only way to advance beyond the contiguous range of
+    // pages already emitted. A jump can revisit but never skip disclosure.
+    let mut last_seen = 0;
     loop {
         let start = if page == 0 { 0 } else { ends[page - 1] };
         let end = ends[page];
@@ -453,22 +456,43 @@ fn paged_preview(
             out.write_all(b"\n").map_err(|e| e.to_string())?;
         }
         out.flush().map_err(|e| e.to_string())?;
+        last_seen = last_seen.max(page + 1);
         let last = page + 1 == ends.len();
         let next = if last { "finish" } else { "next" };
         loop {
             show(
                 out,
                 format_args!(
-                    "\nPage review [Enter: {next}, b: back, a: all, r: review menu, e: edit, q: cancel]: "
+                    "\nPage review [Enter: {next}, b: back, g N: seen, a: all, r: review menu, e: edit, q: cancel]: "
                 ),
             )?;
             let Some(choice) = answer(input)? else {
                 return Ok(PageResult::Complete(SummaryChoice::Cancel));
             };
-            match choice.to_ascii_lowercase().as_str() {
+            let choice = choice.to_ascii_lowercase();
+            let mut words = choice.split_whitespace();
+            if matches!(words.next(), Some("g" | "go")) {
+                let requested = words
+                    .next()
+                    .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&n| (1..=last_seen).contains(&n));
+                if let Some(number) = requested.filter(|_| words.next().is_none()) {
+                    page = number - 1;
+                    break;
+                }
+                show(
+                    out,
+                    format_args!("Choose a seen page with g 1 through g {last_seen}.\n"),
+                )?;
+                continue;
+            }
+            match choice.as_str() {
                 "" => {
                     if last {
+                        // The contiguous disclosed range includes every page.
                         // Enter is only a review action, not write consent.
+                        debug_assert_eq!(last_seen, ends.len());
                         return Ok(PageResult::Complete(SummaryChoice::ReviewedPages));
                     }
                     page += 1;
@@ -489,7 +513,7 @@ fn paged_preview(
                     out,
                     format_args!("Finish paging with Enter, or show all diffs with a first.\n"),
                 )?,
-                _ => show(out, format_args!("Use Enter, b, a, r, e or q.\n"))?,
+                _ => show(out, format_args!("Use Enter, b, g N, a, r, e or q.\n"))?,
             }
         }
     }
