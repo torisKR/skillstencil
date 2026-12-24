@@ -515,11 +515,17 @@ fn summary_choice(
         show(
             out,
             format_args!(
-                "\nAll diffs: type a, then Enter.\n{paging}View files: type v, then Enter.\nAdd rule: type m, then Enter.\n{undo}New draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [{options}]: "
+                "\nAll diffs: type a, then Enter.\n{paging}View files: v; find: v TEXT.\nAdd rule: type m, then Enter.\n{undo}New draft: type e, then Enter.\nCancel: press Enter alone.\nReview first [{options}]: "
             ),
         )?;
-        let choice = answer(input)?.unwrap_or_default().to_ascii_lowercase();
-        match choice.as_str() {
+        let choice = answer(input)?.unwrap_or_default();
+        if let Some(filter) = view_filter(&choice) {
+            if !view_files(changes, filter, input, out)? {
+                return Ok(SummaryChoice::Cancel);
+            }
+            continue;
+        }
+        match choice.to_ascii_lowercase().as_str() {
             "a" | "all" | "show all" => return Ok(SummaryChoice::Reveal),
             "p" | "page" | "pages" if paging_available => {
                 match paged_preview(changes, input, out)? {
@@ -542,11 +548,6 @@ fn summary_choice(
             "m" | "more" => return Ok(SummaryChoice::More),
             "u" | "undo" if can_undo => return Ok(SummaryChoice::Undo),
             "e" | "edit" => return Ok(SummaryChoice::Edit),
-            "v" | "view" => {
-                if !view_files(changes, input, out)? {
-                    return Ok(SummaryChoice::Cancel);
-                }
-            }
             "y" | "yes" => {
                 show(out, format_args!("Show all diffs with a first.\n"))?;
                 if paging_available {
@@ -558,13 +559,25 @@ fn summary_choice(
     }
 }
 
+// Keep the ordinary v/view entry, and accept an optional initial path filter.
+// This only changes which frozen paths are displayed, not selection or consent.
+fn view_filter(choice: &str) -> Option<Option<&str>> {
+    let mut words = choice.splitn(2, char::is_whitespace);
+    let command = words.next()?;
+    if !(command.eq_ignore_ascii_case("v") || command.eq_ignore_ascii_case("view")) {
+        return None;
+    }
+    Some(words.next().map(str::trim).filter(|text| !text.is_empty()))
+}
+
 // Return true for Back, false for cancellation (including EOF).
 fn view_files(
     changes: &[&Target],
+    initial_filter: Option<&str>,
     input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<bool, String> {
-    list_files(out, changes, None)?;
+    list_files(out, changes, initial_filter)?;
     loop {
         show(
             out,
@@ -622,17 +635,14 @@ fn write_choice(
         show(
             out,
             format_args!(
-                "\nView files: type v, then Enter.\nAdd rule: type m, then Enter.\n{undo}New draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
+                "\nView files: v; find: v TEXT.\nAdd rule: type m, then Enter.\n{undo}New draft: type e, then Enter.\nWrite: type y, then Enter.\nCancel: press Enter alone.\nWrite {count} {files}? [y/N] "
             ),
         )?;
         let choice = answer(input)?;
-        if !choice
-            .as_deref()
-            .is_some_and(|s| s.eq_ignore_ascii_case("v") || s.eq_ignore_ascii_case("view"))
-        {
+        let Some(filter) = choice.as_deref().and_then(view_filter) else {
             return Ok(choice);
-        }
-        if !view_files(changes, input, out)? {
+        };
+        if !view_files(changes, filter, input, out)? {
             return Ok(None);
         }
     }
