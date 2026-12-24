@@ -122,6 +122,45 @@ class Wizard(unittest.TestCase):
             self.assertIn(expected, (self.root / name).read_text())
         self.command("doctor")
 
+    def test_mixed_inventory_line_endings_visible_in_preview_and_file_review(self):
+        self.put(".skillstencil/rules.md", "- Preserve handwritten notes.\n")
+        self.put(".skillstencil/skills.tsv", "review-patch\tReview a patch.\n")
+        self.put(".skillstencil/skills/review-patch.md", "Check the patch.\n")
+        self.command("sync", "--apply")
+        index = self.root / ".skillstencil/generated.tsv"
+        normalized = index.read_bytes()
+        index.write_bytes(normalized.replace(b"review-patch\n", b"review-patch\r\n"))
+        before = snapshot(self.root)
+        hunk = (b"  @@ from line 2 @@",
+                b"-review-patch", b"  (line ending: CRLF)",
+                b"+review-patch", b"  (line ending: LF)")
+        for accept in (False, True):
+            with self.subTest(accept=accept), Terminal(self.root, size=(12, 32)) as t:
+                self.preview(t, "")
+                self.assertIn(b"\n".join(hunk), b"\n".join(t.output.splitlines()))
+                self.assertEqual(snapshot(self.root), before)
+                t.output = b""
+                t.send("v\n")
+                t.until("File number (Enter: back):")
+                self.assertIn(b"1. .skillstencil/generated.tsv", t.output)
+                t.output = b""
+                t.send("1\n")
+                t.until("File number (Enter: back):")
+                self.assertIn(b"\n".join(hunk), b"\n".join(t.output.splitlines()))
+                self.assertEqual(snapshot(self.root), before)
+                t.output = b""
+                t.send("\n")
+                t.until("Write 1 file? [y/N]")
+                self.assertEqual(snapshot(self.root), before)
+                t.send("y\n" if accept else "\n")
+                t.until("Applied 1 file change(s)." if accept else "Cancelled.")
+                t.exit()
+            if not accept:
+                self.assertEqual(snapshot(self.root), before)
+        before[Path(".skillstencil/generated.tsv")] = normalized
+        self.assertEqual(snapshot(self.root), before)
+        self.command("doctor")
+
     def test_edit_replaces_the_draft_and_requires_a_fresh_confirmation(self):
         self.put("AGENTS.md", "Handwritten project notes.\n")
         original = snapshot(self.root)
@@ -499,7 +538,7 @@ class Wizard(unittest.TestCase):
             if row.startswith((b"create  ", b"update  ")):
                 action, path = row.split(None, 1)
                 blocks.append([action + b"  " + path])
-            elif blocks and row.startswith((b"  @@ from line ", b"+", b"-", b"  (no final newline)")):
+            elif blocks and row.startswith((b"  @@ from line ", b"+", b"-", b"  (no final newline)", b"  (line ending: ")):
                 blocks[-1].append(row)
         return blocks
 
@@ -909,6 +948,34 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.assertEqual((self.root / ".skillstencil/rules.md").read_text(), original + f"\n- {rule}\n")
         self.command("doctor")
+
+    def test_paging_preserves_mixed_line_ending_annotations(self):
+        self.large_plan_fixture(8)
+        self.command("sync", "--apply")
+        index = self.root / ".skillstencil/generated.tsv"
+        normalized = index.read_bytes()
+        mixed = normalized.replace(b"review-07\n", b"review-07\r\n")
+        self.assertNotEqual(mixed, normalized)
+        index.write_bytes(mixed)
+        for number in range(8):
+            self.put(f".skillstencil/skills/review-{number:02}.md", "Read updated notes.\n")
+        before = snapshot(self.root)
+        expected = self.capture_full_patch("", 17)
+        self.assertIn(b"-review-07\n  (line ending: CRLF)\n"
+                      b"+review-07\n  (line ending: LF)\n", expected)
+        # The normal and paged review must disclose the same exact bytes.
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            pages = [self.read_page(t)]
+            self.assertEqual(self.collect_remaining_pages(t, pages, before), expected)
+            self.finish_paging(t, 17, before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
 
     def test_paging_long_utf8_line_crlf_bom_and_full_reveal_from_start(self):
         old_source = "\ufeff- " + "가🙂" * 2000 + "\r\n"
