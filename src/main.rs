@@ -20,6 +20,7 @@ Getting started: open your project folder in a terminal and run
 
 Optional commands for automation and agent-assisted setup:
 Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
+       skillstencil sync [--root DIR] --print PATH
        skillstencil doctor [--root DIR]
 
   connect  Preview project-local setup skill files.
@@ -54,12 +55,24 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
         _ => unreachable!("subcommand was validated before parsing its options"),
     };
     let apply_usage = if can_apply { " [--apply]" } else { "" };
+    let print_usage = if command == "sync" {
+        "\n       skillstencil sync [--root DIR] --print PATH"
+    } else {
+        ""
+    };
     println!(
-        "Usage: skillstencil {command} [--root DIR]{apply_usage}\n\n{detail}\n\n\
+        "Usage: skillstencil {command} [--root DIR]{apply_usage}{print_usage}\n\n{detail}\n\n\
          Options:\n  --root DIR  Use this project folder instead of the current directory."
     );
     if can_apply {
         println!("  --apply     Write planned changes. Omit to preview without writing.");
+    }
+    if command == "sync" {
+        println!("  --print PATH  Print one complete planned file to stdout, without writing.");
+        println!("                Use an exact path listed by sync, e.g. AGENTS.md.");
+        println!("                Cannot combine with --apply.");
+        println!("                Shell redirection can overwrite files; redirect only to a");
+        println!("                separate file, never to a project source or output.");
     }
     println!("  -h, --help  Show help for this command.");
 }
@@ -237,15 +250,27 @@ fn run() -> Result<u8, String> {
     let can_apply = command != "doctor";
     let mut dir = None;
     let mut apply = false;
+    let mut print_path = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--apply") if !apply && can_apply => apply = true,
+            Some("--print") if command == "sync" && print_path.is_none() => {
+                let value = args
+                    .next()
+                    .and_then(|arg| arg.into_string().ok())
+                    .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                    .ok_or("--print needs an exact planned output path (e.g. AGENTS.md)")?;
+                print_path = Some(value);
+            }
             Some("--root") if dir.is_none() => {
                 let value = args
                     .next()
                     .filter(|arg| {
                         !arg.is_empty()
-                            && !matches!(arg.to_str(), Some("--root" | "--apply" | "--help" | "-h"))
+                            && !matches!(
+                                arg.to_str(),
+                                Some("--root" | "--apply" | "--print" | "--help" | "-h")
+                            )
                     })
                     .ok_or(
                         "--root needs a directory (e.g. --root ./project). \
@@ -260,6 +285,9 @@ fn run() -> Result<u8, String> {
             _ => return Err("unknown, duplicate, or unsupported option (see --help)".into()),
         }
     }
+    if apply && print_path.is_some() {
+        return Err("--print cannot combine with --apply; use sync --apply separately".into());
+    }
     let requested = dir.unwrap_or_else(|| PathBuf::from("."));
     if command == "connect" {
         onboarding::check_root(&requested)?;
@@ -273,6 +301,18 @@ fn run() -> Result<u8, String> {
         "init" => profile::init(&root)?,
         _ => profile::sync(&root)?,
     };
+    if let Some(path) = print_path {
+        // Select from the already validated sync plan, never read an arbitrary
+        // file supplied by the caller. Include no diff or status text on stdout.
+        let target = plan.iter().find(|target| target.path == path).ok_or(
+            "--print path is not a planned output; run skillstencil sync to list output paths",
+        )?;
+        let mut out = io::stdout().lock();
+        out.write_all(target.new.as_bytes())
+            .and_then(|_| out.flush())
+            .map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
     if command == "doctor" {
         // The status remains a drift check; advisory compatibility notes are not failures.
         let _ = doctor::codex_notes(&root, &plan, &mut io::stderr().lock());
