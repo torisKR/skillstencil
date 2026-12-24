@@ -161,6 +161,49 @@ class Wizard(unittest.TestCase):
         self.assertEqual(snapshot(self.root), before)
         self.command("doctor")
 
+    def test_trailing_markdown_spaces_visible_in_preview_and_file_review(self):
+        self.put(".skillstencil/rules.md", "Run tests.  \nRecord results.\n")
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\n")
+        self.command("sync", "--apply")
+        self.put(".skillstencil/rules.md", "Run tests.\nRecord results.\n")
+        before = snapshot(self.root)
+        removed = b"-Run tests.  \n  (trailing spaces: 2)\n"
+        added = b"+Run tests.\n"
+        for accept in (False, True):
+            with self.subTest(accept=accept), Terminal(self.root, size=(12, 32)) as t:
+                self.preview(t, "")
+                visible = t.output.replace(b"\r\n", b"\n")
+                self.assertEqual(visible.count(removed), 2)
+                self.assertEqual(visible.count(added), 2)
+                self.assertEqual(snapshot(self.root), before)
+                t.output = b""
+                t.send("v\n")
+                t.until("File number (Enter: back):")
+                for number in (1, 2):
+                    t.output = b""
+                    t.send(f"{number}\n")
+                    t.until("File number (Enter: back):")
+                    visible = t.output.replace(b"\r\n", b"\n")
+                    self.assertEqual(visible.count(removed), 1)
+                    self.assertEqual(visible.count(added), 1)
+                    self.assertEqual(snapshot(self.root), before)
+                t.output = b""
+                t.send("\n")
+                t.until("Write 2 files? [y/N]")
+                self.assertEqual(snapshot(self.root), before)
+                t.send("y\n" if accept else "\n")
+                t.until("Applied 2 file change(s)." if accept else "Cancelled.")
+                t.exit()
+            if not accept:
+                self.assertEqual(snapshot(self.root), before)
+        for name in ("AGENTS.md", "CLAUDE.md"):
+            data = (self.root / name).read_bytes()
+            self.assertIn(b"Run tests.\nRecord results.\n", data)
+            self.assertNotIn(b"trailing spaces:", data)
+            before[Path(name)] = data
+        self.assertEqual(snapshot(self.root), before)
+        self.command("doctor")
+
     def test_edit_replaces_the_draft_and_requires_a_fresh_confirmation(self):
         self.put("AGENTS.md", "Handwritten project notes.\n")
         original = snapshot(self.root)
@@ -538,7 +581,7 @@ class Wizard(unittest.TestCase):
             if row.startswith((b"create  ", b"update  ")):
                 action, path = row.split(None, 1)
                 blocks.append([action + b"  " + path])
-            elif blocks and row.startswith((b"  @@ from line ", b"+", b"-", b"  (no final newline)", b"  (line ending: ")):
+            elif blocks and row.startswith((b"  @@ from line ", b"+", b"-", b"  (no final newline)", b"  (line ending: ", b"  (trailing ")):
                 blocks[-1].append(row)
         return blocks
 
@@ -972,6 +1015,30 @@ class Wizard(unittest.TestCase):
             pages = [self.read_page(t)]
             self.assertEqual(self.collect_remaining_pages(t, pages, before), expected)
             self.finish_paging(t, 17, before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_paging_preserves_trailing_whitespace_counts(self):
+        self.large_plan_fixture(8)
+        for number in range(8):
+            self.put(f".skillstencil/skills/review-{number:02}.md", "Run tests.  \nRecord results.\n")
+        self.command("sync", "--apply")
+        for number in range(8):
+            self.put(f".skillstencil/skills/review-{number:02}.md", "Run tests.\nRecord results.\n")
+        self.put(".skillstencil/rules.md", "- Updated shared rule.\n")
+        before = snapshot(self.root)
+        expected = self.capture_full_patch("", 18)
+        self.assertEqual(expected.count(b"-Run tests.  \n  (trailing spaces: 2)\n"), 16)
+        with Terminal(self.root, size=(12, 32)) as t:
+            self.start(t, "")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            pages = [self.read_page(t)]
+            self.assertEqual(self.collect_remaining_pages(t, pages, before), expected)
+            self.finish_paging(t, 18, before)
             t.send("\n")
             t.until("Cancelled. Nothing written.")
             t.exit()

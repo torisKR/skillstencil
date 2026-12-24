@@ -210,3 +210,39 @@ fn mixed_inventory_line_endings_are_visible_before_sync() {
     assert_eq!(project.snapshot(), expected);
     assert!(project.run(&["doctor"]).status.success());
 }
+
+#[test]
+fn markdown_trailing_hard_break_changes_are_visible_before_sync() {
+    let project = Project::new();
+    const RULES: &str = ".skillstencil/rules.md";
+    project.put(RULES, "Run tests.  \nRecord results.\n");
+    project.put(".skillstencil/skills.tsv", "# Empty catalog.\n");
+    assert!(project.run(&["sync", "--apply"]).status.success());
+    project.put(RULES, "Run tests.\nRecord results.\n");
+    let before = project.snapshot();
+
+    let preview = project.run(&["sync"]);
+    assert!(preview.status.success(), "{preview:?}");
+    let shown = String::from_utf8(preview.stdout).unwrap();
+    assert_eq!(
+        shown
+            .matches("-Run tests.  \n  (trailing spaces: 2)\n")
+            .count(),
+        2,
+        "{shown}"
+    );
+    assert_eq!(shown.matches("+Run tests.\n").count(), 2);
+    assert_eq!(project.snapshot(), before);
+
+    let applied = project.run(&["sync", "--apply"]);
+    assert!(applied.status.success(), "{applied:?}");
+    let mut expected = before;
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        let new = fs::read_to_string(project.0.join(name)).unwrap();
+        assert!(new.contains("Run tests.\nRecord results.\n"));
+        assert!(!new.contains("trailing spaces:"));
+        expected.insert(PathBuf::from(name), Some(new.into_bytes()));
+    }
+    assert_eq!(project.snapshot(), expected);
+    assert!(project.run(&["doctor"]).status.success());
+}
