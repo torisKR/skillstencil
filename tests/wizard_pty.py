@@ -1,6 +1,7 @@
 """Unix terminal acceptance tests: python3 tests/wizard_pty.py path/to/skillstencil."""
 import errno
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import pty
@@ -20,10 +21,20 @@ BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstenc
 
 
 class Terminal:
-    def __init__(self, root, command=None, env=None, size=None):
+    def __init__(self, root, command=None, env=None, size=None,
+                 output_processing=True, read_size=65536, capture_flags=False):
         self.master, slave = pty.openpty()
         self.output = b""
+        self.read_size = read_size
         try:
+            # Diagnostic callers only: default PTYs retain all their
+            # original flags. The LF-only control disables output mapping.
+            if capture_flags or not output_processing:
+                attrs = termios.tcgetattr(slave)
+                if not output_processing:
+                    attrs[1] &= ~termios.OPOST
+                    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                self.output_flags = termios.tcgetattr(slave)[1]
             if size is not None:
                 rows, columns = size
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -48,7 +59,7 @@ class Terminal:
             if not select.select([self.master], [], [], wait)[0]:
                 raise AssertionError(f"timeout: {marker!r}, {self.output!r}")
             try:
-                chunk = os.read(self.master, 65536)
+                chunk = os.read(self.master, self.read_size)
             except OSError as exc:
                 if exc.errno != errno.EIO:
                     raise
@@ -488,11 +499,126 @@ class Wizard(unittest.TestCase):
             t.exit()
         self.assertEqual(snapshot(self.root), before)
 
+    def direct_filter_cli_oracle(self, rule, original):
+        # Independent non-PTY sync over a disposable shadow of this LF-only
+        # fixture, with the exact proposed source rule; no original writes.
+        source = original.encode()
+        addition = ("- " + rule + "\n").encode()
+        self.assertTrue(source.endswith(b"\n"))
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "shadow"
+            shutil.copytree(self.root, shadow)
+            (shadow / self.BATCH_RULES).write_bytes(source + addition)
+            before = snapshot(shadow)
+            result = subprocess.run([BIN, "sync"], cwd=shadow, capture_output=True,
+                                    check=True, timeout=15)
+            self.assertEqual(snapshot(shadow), before)
+        suffix = b"Preview: 131 change(s); nothing written. Repeat with --apply to write.\n"
+        self.assertTrue(result.stdout.endswith(suffix), result.stdout[-160:])
+        body = re.sub(rb"(?m)^create   ", b"create  ", result.stdout[:-len(suffix)])
+        source_diff = (f"update  .skillstencil/rules.md\n  @@ from line {source.count(bytes([10])) + 1} @@\n"
+                       .encode() + b"+" + addition)
+        oracle = source_diff + body
+        self.assertNotIn(b"\r", oracle)
+        self.assertEqual(len(self.diff_blocks(oracle)), 132)
+        return oracle
+
+    @staticmethod
+    def direct_filter_capture_report(raw, full, oracle, flags):
+        def digest(data):
+            if data is None:
+                return "unavailable"
+            return f"{len(data)} bytes/sha256={hashlib.sha256(data).hexdigest()}"
+        def difference(actual, expected):
+            if actual is None:
+                return "unavailable"
+            if actual == expected:
+                return "exact"
+            first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                         min(len(actual), len(expected)))
+            suffix = next((i for i, (a, b) in enumerate(zip(reversed(actual), reversed(expected))) if a != b),
+                          min(len(actual), len(expected)))
+            return (f"first={first} matching suffix={suffix} "
+                    f"actual={actual[max(0, first-15):first+35]!r} "
+                    f"expected={expected[max(0, first-15):first+35]!r}")
+        opening = b"Full preview: 132 file change(s). Nothing written.\n"
+        footer = b"\nView files: v; find: v TEXT."
+        mapped = bool(flags & termios.OPOST and flags & termios.ONLCR)
+        raw_oracle = oracle
+        if mapped:
+            opening = opening.replace(b"\n", b"\r\n")
+            footer = footer.replace(b"\n", b"\r\n")
+            raw_oracle = oracle.replace(b"\n", b"\r\n")
+        body = None
+        try:
+            start = raw.index(opening) + len(opening)
+            body = raw[start:raw.index(footer, start)]
+        except ValueError:
+            pass
+        observed = body if body is not None else raw
+        repeated_cr = [m.start() for m in re.finditer(rb"\r{2,}\n", observed)]
+        # Only a diagnostic comparison on the independently LF-only oracle;
+        # no capture ever passes by deleting an extra CR or changing counts.
+        report = (f"flags={flags:#x} OPOST={bool(flags & termios.OPOST)} "
+                  f"ONLCR={bool(flags & termios.ONLCR)} capture={digest(raw)} "
+                  f"raw-body={digest(body)} raw-oracle={digest(raw_oracle)} "
+                  f"normalized={digest(full)} oracle={digest(oracle)} "
+                  f"CR={observed.count(bytes([13]))} LF={observed.count(bytes([10]))} "
+                  f"CRLF={observed.count(bytes([13,10]))} extra-CR-lines={len(repeated_cr)} "
+                  f"offsets={repeated_cr[:16]} (body offsets if framed), "
+                  f"raw diff: {difference(body, raw_oracle)}; "
+                  f"normalized diff: {difference(full, oracle)}; "
+                  f"diagnostic CR-stripped body exact={None if body is None else body.replace(bytes([13]), b'') == oracle}; "
+                  f"frame tail={raw[-100:]!r}")
+        return body, raw_oracle, report
+
+    def direct_filter_check_capture(self, raw, full, oracle, flags, label, post, expected=None):
+        body, raw_oracle, report = self.direct_filter_capture_report(raw, full, oracle, flags)
+        print(f"Direct filter PTY {label}: {report}", flush=True)
+        # Keep the original reference-versus-reveal assertion, in addition
+        # to an independent exact logical and exact raw byte comparison.
+        if expected is not None:
+            self.assertEqual(full, expected, report)
+        if post:
+            self.assertTrue(flags & termios.OPOST, report)
+            self.assertTrue(flags & termios.ONLCR, report)
+        else:
+            self.assertFalse(flags & termios.OPOST, report)
+            self.assertNotIn(b"\r", raw, report)
+        self.assertTrue(full == oracle, report)
+        self.assertTrue(body == raw_oracle, report)
+        self.assertEqual(len(self.diff_blocks(full)), 132, report)
+
+    def direct_filter_full_capture(self, t, oracle, label, post, expected=None):
+        try:
+            full = self.full_patch_payload(t, 132)
+        except (AssertionError, ValueError):
+            _, _, report = self.direct_filter_capture_report(t.output, None, oracle, t.output_flags)
+            print(f"Direct filter PTY {label} framing failure: {report}", flush=True)
+            raise
+        self.direct_filter_check_capture(t.output, full, oracle, t.output_flags,
+                                        label, post, expected)
+        return full
+
     def test_direct_filter_from_large_review_menus_preserves_numbers_and_consent(self):
         original = self.large_plan_fixture(64)
         before = snapshot(self.root)
         rule = "Review the exact generated patch."
-        expected = self.capture_full_patch(rule, 132)
+        captures = []
+        try:
+            expected = self.capture_full_patch(rule, 132, raw_capture=captures)
+        except (AssertionError, ValueError):
+            if captures:
+                oracle = self.direct_filter_cli_oracle(rule, original)
+                raw, flags = captures[0]
+                _, _, report = self.direct_filter_capture_report(raw, None, oracle, flags)
+                print("Direct filter PTY reference framing failure: " + report, flush=True)
+            raise
+        # Build the independent oracle only after the original reference
+        # capture, so its work cannot perturb that default PTY interaction.
+        oracle = self.direct_filter_cli_oracle(rule, original)
+        raw, flags = captures[0]
+        self.direct_filter_check_capture(raw, expected, oracle, flags, "original reference", True)
         blocks = self.diff_blocks(expected)
         numbered = [f"{i}. ".encode() + block[0].split(b"  ", 1)[1]
                     for i, block in enumerate(blocks, 1)]
@@ -504,7 +630,7 @@ class Wizard(unittest.TestCase):
             return [row for row in t.output.splitlines()
                     if row.partition(b". ")[0].isdigit()]
 
-        with Terminal(self.root, size=(12, 32)) as t:
+        with Terminal(self.root, size=(12, 32), capture_flags=True) as t:
             self.start(t, rule)
             t.until(self.PAGING_SUMMARY)
             self.assertIn(b"View files: v; find: v TEXT.", t.output)
@@ -549,7 +675,7 @@ class Wizard(unittest.TestCase):
 
             t.output = b""
             t.send("a\n")
-            self.assertEqual(self.full_patch_payload(t, 132), expected)
+            self.direct_filter_full_capture(t, oracle, "original filtered reveal", True, expected)
             t.output = b""
             t.send("view review-31\n")
             t.until("File number (Enter: back):")
@@ -574,6 +700,71 @@ class Wizard(unittest.TestCase):
         self.assertEqual((self.root / ".skillstencil/rules.md").read_text(),
                          original + f"- {rule}\n")
         self.command("doctor")
+
+    def test_direct_filter_transport_diagnostic_repeated_exact_bytes(self):
+        # One LF-only raw control and finite default replay under queue
+        # pressure on the same actual fixture. A mismatch is never excused
+        # by the separate control. All runs cancel at the write prompt.
+        original = self.large_plan_fixture(64)
+        rule = "Review the exact generated patch."
+        oracle = self.direct_filter_cli_oracle(rule, original)
+        before = snapshot(self.root)
+        desired = [block[0].split(b"  ", 1)[1] for block in self.diff_blocks(oracle)
+                   if b"/review-31/" in block[0]]
+        self.assertEqual(len(desired), 2)
+        configs = [(False, 1023, 0.04)]
+        configs += [(True, read, delay) for read in (63, 257, 1023, 65536)
+                    for delay in (0.01, 0.04) for _ in range(4)]
+        failures = []
+        attempted = 0
+        deadline = time.monotonic() + 75
+        for post, read, delay in configs:
+            if time.monotonic() >= deadline:
+                break
+            attempted += 1
+            label = f"replay {attempted} post={post} read={read} delay={delay}"
+            with Terminal(self.root, size=(12, 32), output_processing=post,
+                          read_size=read, capture_flags=True) as t:
+                try:
+                    self.start(t, rule)
+                    t.until(self.PAGING_SUMMARY)
+                    t.output = b""
+                    t.send("v review-31\n")
+                    t.until("File number (Enter: back):")
+                    paths = [row.partition(b". ")[2] for row in t.output.splitlines()
+                             if row.partition(b". ")[0].isdigit()]
+                    self.assertEqual(paths, desired)
+                    self.assertNotIn(b"[y/N]", t.output)
+                    t.output = b""
+                    t.send("yes\n")
+                    t.until("Choose a listed file number.")
+                    t.until("File number (Enter: back):")
+                    t.output = b""
+                    t.send("\n")
+                    t.until(self.PAGING_SUMMARY)
+                    t.output = b""
+                    t.send("yes\n")
+                    t.until(self.PAGING_SUMMARY)
+                    self.assertIn(b"Show all diffs with a first.", t.output)
+                    self.assertEqual(snapshot(self.root), before)
+                    t.output = b""
+                    t.send("a\n")
+                    time.sleep(delay)
+                    self.direct_filter_full_capture(t, oracle, label, post)
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("\n")
+                    t.until("Cancelled. Nothing written.")
+                    t.exit()
+                except (AssertionError, ValueError) as error:
+                    # Keep one record per capture. Full byte diagnostics are
+                    # printed before the equality assertion; framing errors
+                    # retain bounded raw context too.
+                    failures.append((label, str(error)[:500]))
+            self.assertEqual(snapshot(self.root), before)
+        print(f"Direct filter replay: {attempted}/{len(configs)} attempted, "
+              f"{len(failures)} failed captures.", flush=True)
+        self.assertFalse(failures, failures)
+        self.assertEqual(attempted, len(configs), "Direct filter replay scheduling exceeded 75 seconds")
 
     def test_direct_filter_from_small_write_menu_keeps_plain_view_and_eof(self):
         for command, selected in (("v AGENTS.md", [b"3. AGENTS.md"]),
@@ -998,14 +1189,18 @@ class Wizard(unittest.TestCase):
         end = output.index(b"\nView files: v; find: v TEXT.", start)
         return output[start:end]
 
-    def capture_full_patch(self, rule, count):
+    def capture_full_patch(self, rule, count, raw_capture=None):
         before = snapshot(self.root)
-        with Terminal(self.root, size=(24, 80)) as t:
+        with Terminal(self.root, size=(24, 80), capture_flags=raw_capture is not None) as t:
             self.start(t, rule)
             t.until(self.PAGING_SUMMARY)
             t.output = b""
             t.send("a\n")
-            payload = self.full_patch_payload(t, count)
+            try:
+                payload = self.full_patch_payload(t, count)
+            finally:
+                if raw_capture is not None:
+                    raw_capture.append((t.output, t.output_flags))
             self.assertEqual(snapshot(self.root), before)
             t.send("\n")
             t.until("Cancelled. Nothing written.")
