@@ -165,6 +165,15 @@ fn diff(out: &mut impl Write, old: &str, new: &str) -> io::Result<()> {
 
 fn diff_hunk(out: &mut impl Write, line: usize, old: &[&str], new: &[&str]) -> io::Result<()> {
     writeln!(out, "  @@ from line {line} @@")?;
+    // The terminal preview always emits LF. In a hunk containing both
+    // LF and CRLF, identical-looking +/- lines could otherwise hide a
+    // real line-ending change. Label both endings only in such hunks;
+    // ordinary LF-only and CRLF-only hunks keep their compact output.
+    let mixed_endings = old.iter().chain(new).any(|line| line.ends_with("\r\n"))
+        && old
+            .iter()
+            .chain(new)
+            .any(|line| line.ends_with('\n') && !line.ends_with("\r\n"));
     for (prefix, lines) in [('-', old), ('+', new)] {
         for line in lines {
             writeln!(
@@ -174,6 +183,9 @@ fn diff_hunk(out: &mut impl Write, line: usize, old: &[&str], new: &[&str]) -> i
             )?;
             if !line.ends_with('\n') {
                 writeln!(out, "  (no final newline)")?;
+            } else if mixed_endings {
+                let eol = if line.ends_with("\r\n") { "CRLF" } else { "LF" };
+                writeln!(out, "  (line ending: {eol})")?;
             }
         }
     }
@@ -503,6 +515,41 @@ mod diff_tests {
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn mixed_line_endings_are_visible_without_printing_carriage_returns() {
+        for (old, new, expected) in [
+            (
+                "keep\nDemo\r\n",
+                "keep\nDemo\n",
+                "  @@ from line 2 @@\n-Demo\n  (line ending: CRLF)\n+Demo\n  (line ending: LF)\n",
+            ),
+            (
+                "keep\nDemo\n",
+                "keep\nDemo\r\n",
+                "  @@ from line 2 @@\n-Demo\n  (line ending: LF)\n+Demo\n  (line ending: CRLF)\n",
+            ),
+            (
+                "\u{feff}한글  \r\nlast\t",
+                "\u{feff}한글  \nlast\t\r\n",
+                "  @@ from line 1 @@\n-\u{feff}한글  \n  (line ending: CRLF)\n-last\t\n  (no final newline)\n+\u{feff}한글  \n  (line ending: LF)\n+last\t\n  (line ending: CRLF)\n",
+            ),
+            (
+                "old\r\n",
+                "new\r\n",
+                "  @@ from line 1 @@\n-old\n+new\n",
+            ),
+            (
+                "old\n",
+                "new\n",
+                "  @@ from line 1 @@\n-old\n+new\n",
+            ),
+        ] {
+            let mut out = Vec::new();
+            diff(&mut out, old, new).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap(), expected);
+        }
     }
 
     #[test]
