@@ -170,3 +170,43 @@ fn early_skill_insertion_previews_only_the_new_line_and_refreshed_stamps() {
     assert!(current.status.success(), "{current:?}");
     assert_eq!(project.snapshot(), after);
 }
+
+#[test]
+fn mixed_inventory_line_endings_are_visible_before_sync() {
+    let project = Project::new();
+    project.put(".skillstencil/rules.md", "- Preserve handwritten notes.\n");
+    project.put(
+        ".skillstencil/skills.tsv",
+        "review-patch\tReview a patch.\n",
+    );
+    project.put(SOURCE, "Check the patch.\n");
+    assert!(project.run(&["sync", "--apply"]).status.success());
+    let path = project.0.join(".skillstencil/generated.tsv");
+    let normalized = fs::read_to_string(&path).unwrap();
+    let mixed = normalized.replace("review-patch\n", "review-patch\r\n");
+    fs::write(&path, mixed.as_bytes()).unwrap();
+    let before = project.snapshot();
+
+    let preview = project.run(&["sync"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains(concat!(
+        "update   .skillstencil/generated.tsv\n",
+        "  @@ from line 2 @@\n",
+        "-review-patch\n",
+        "  (line ending: CRLF)\n",
+        "+review-patch\n",
+        "  (line ending: LF)\n",
+    )));
+    assert!(!preview.stdout.contains(&b'\r'));
+    assert_eq!(project.snapshot(), before);
+
+    let applied = project.run(&["sync", "--apply"]);
+    assert!(applied.status.success(), "{applied:?}");
+    let mut expected = before;
+    expected.insert(
+        PathBuf::from(".skillstencil/generated.tsv"),
+        Some(normalized.into_bytes()),
+    );
+    assert_eq!(project.snapshot(), expected);
+    assert!(project.run(&["doctor"]).status.success());
+}
