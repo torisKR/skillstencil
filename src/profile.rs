@@ -75,7 +75,7 @@ fn has_managed_profile(root: &Path) -> Result<bool, String> {
             return Ok(true);
         }
     }
-    Ok(find_managed_skill(root, |_| true)?.is_some())
+    Ok(find_managed_skill(root, |_| true, &mut BTreeMap::new())?.is_some())
 }
 
 // An incomplete checkout or stale inventory may retain unrecorded rendered
@@ -84,10 +84,14 @@ fn has_managed_profile(root: &Path) -> Result<bool, String> {
 // bodies. Fold case only for discovery, not catalog validation or adoption.
 // A listed case variant also requires review if its retained managed copy
 // would otherwise be duplicated by creating a genuinely absent canonical file.
+// Existing-canonical variants are only candidates when both actual spellings
+// occur in this one directory scan. Defer positive stamp checks until the
+// ordinary canonical plan has passed validation.
 // As with the other I/O, these filesystem checks assume a trusted, idle tree.
 fn find_managed_skill(
     root: &Path,
     matches_id: impl Fn(&str) -> bool,
+    existing_aliases: &mut BTreeMap<String, Vec<String>>,
 ) -> Result<Option<String>, String> {
     let mut considered = 0;
     for adapter in ADAPTERS {
@@ -103,6 +107,8 @@ fn find_managed_skill(
         if !usable {
             continue;
         }
+        let mut canonical_names = BTreeSet::new();
+        let mut pending_aliases = Vec::new();
         for item in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", adapter.skills))? {
             considered += 1;
             if considered > 1024 {
@@ -119,6 +125,7 @@ fn find_managed_skill(
             }
             let matched = matches_id(&id);
             if !matched && actual == id {
+                canonical_names.insert(id);
                 continue;
             }
             let missing_canonical = if matched {
@@ -126,11 +133,18 @@ fn find_managed_skill(
             } else {
                 let canonical = format!("{}/{id}/SKILL.md", adapter.skills);
                 let dest = fs_guard::validate(root, &canonical)?;
-                // Probe the actual filesystem. If canonical spelling already
-                // resolves (including on a case-insensitive volume), this is
-                // not a create; do not infer identity or inspect the alias.
+                // Existing canonical lookup can also resolve the same
+                // case-variant entry on a case-insensitive volume. Record
+                // spellings only; don't infer identity or inspect the alias.
                 match fs::symlink_metadata(dest) {
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        pending_aliases.push((
+                            id,
+                            canonical,
+                            format!("{}/{actual}/SKILL.md", adapter.skills),
+                        ));
+                        continue;
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(canonical),
                     Err(e) => return Err(format!("{canonical}: {e}")),
                 }
@@ -145,6 +159,13 @@ fn find_managed_skill(
                     return Err(format!("{actual_path}: retained managed skill uses a case-variant folder and canonical destination {canonical} is missing. Move the retained copy outside project skill folders or restore its canonical folder spelling before syncing. No files changed."));
                 }
                 return Ok(Some(actual_path));
+            }
+        }
+        // Every name recorded here has already counted against the global
+        // directory-entry bound. No second listing or case identity guess.
+        for (id, canonical, actual) in pending_aliases {
+            if canonical_names.contains(&id) {
+                existing_aliases.entry(canonical).or_default().push(actual);
             }
         }
     }
@@ -427,7 +448,10 @@ pub(crate) fn sync_sources(root: &Path, body: &str, manifest: &str) -> Result<Ve
     // The inventory and catalog may both have been restored from an older
     // revision, leaving newer copies active. Even a well-formed inventory
     // matching the current catalog does not prove that no orphan remains.
-    if let Some(path) = find_managed_skill(root, |id| !entries.contains_key(id))? {
+    let mut existing_aliases = BTreeMap::new();
+    if let Some(path) =
+        find_managed_skill(root, |id| !entries.contains_key(id), &mut existing_aliases)?
+    {
         let reason = if old_index.is_some() {
             "but not recorded in the generated inventory"
         } else {
@@ -472,6 +496,30 @@ pub(crate) fn sync_sources(root: &Path, body: &str, manifest: &str) -> Result<Ve
     });
     if let Some(t) = targets.iter().find(|t| t.new.len() > 256 * 1024) {
         return Err(format!("{}: output exceeds 256 KiB", t.path));
+    }
+    // Existing canonical paths have passed the ordinary read, render/checksum,
+    // and size guards. Require separate actual entry spellings and a positive
+    // bounded stamp check; unknown/unreadable aliases remain as previously
+    // ignored in this existing-canonical branch. Never follow links or adopt.
+    if !existing_aliases.is_empty() {
+        for target in &targets {
+            if target.old.is_none() {
+                continue;
+            }
+            let Some(aliases) = existing_aliases.get(&target.path) else {
+                continue;
+            };
+            for actual in aliases {
+                let path = root.join(actual);
+                if path
+                    .parent()
+                    .is_some_and(|dir| plain_dir(dir).unwrap_or(false))
+                    && managed_skill_trailer(&path).unwrap_or(false)
+                {
+                    return Err(format!("{actual}: retained managed skill in a separate case-variant folder alongside existing canonical destination {}. Review and move the retained copy outside project skill folders before syncing. No files changed.", target.path));
+                }
+            }
+        }
     }
     Ok(targets)
 }

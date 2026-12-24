@@ -331,7 +331,7 @@ fn listed_case_alias_requires_recovery_only_before_new_canonical_creation() {
 }
 
 #[test]
-fn listed_case_alias_guard_preserves_unmanaged_and_existing_duplicate_policy() {
+fn listed_case_alias_guard_preserves_unmanaged_policy() {
     for adapter in ADAPTERS {
         let fixture = Workspace::synced();
         let root = &fixture.0;
@@ -368,14 +368,189 @@ fn listed_case_alias_guard_preserves_unmanaged_and_existing_duplicate_policy() {
         assert_eq!(fs::read(invalid.join("SKILL.md")).unwrap(), original);
         assert_eq!(fs::read(&canonical).unwrap(), original);
 
-        // Both independent files already exist, which is intentionally not
-        // a new-create conflict. No adoption or deletion of the old alias.
-        fs::write(&actual, &original).unwrap();
+        // The new canonical file and the independent manual alias can still
+        // coexist. Do not adopt or delete unrelated handwritten content.
         let before = snapshot(root);
         for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
             let out = run(root, args);
             assert!(out.status.success(), "{args:?}: {out:?}");
             assert_eq!(snapshot(root), before);
+        }
+    }
+}
+
+// Recreate the legacy state without assuming filesystem case sensitivity.
+// The old generator could make the lowercase file after a case-only rename.
+fn existing_case_pair(
+    root: &Path,
+    adapter: &str,
+    alias: &str,
+) -> (PathBuf, PathBuf, Vec<u8>, bool) {
+    let (actual, original) = rename_generated(root, adapter, alias);
+    let canonical = root.join(adapter).join("review-patch/SKILL.md");
+    let distinct = !canonical_present(&canonical);
+    if distinct {
+        fs::create_dir(canonical.parent().unwrap()).unwrap();
+        fs::write(&canonical, &original).unwrap();
+    }
+    let names = fs::read_dir(root.join(adapter))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert!(names.contains(&alias.into()));
+    assert_eq!(names.contains(&"review-patch".into()), distinct);
+    assert_eq!(fs::read(&canonical).unwrap(), original);
+    (actual, canonical, original, distinct)
+}
+
+#[test]
+fn verified_distinct_existing_case_pair_requires_owner_recovery() {
+    for adapter in ADAPTERS {
+        for alias in ["Review-Patch", "REVIEW-PATCH"] {
+            for ending in ["original", "no-final-lf", "extra-crlf"] {
+                let fixture = Workspace::synced();
+                let root = &fixture.0;
+                let (actual, canonical, original, distinct) =
+                    existing_case_pair(root, adapter, alias);
+                if !distinct {
+                    // A case-insensitive lookup is one directory entry, not
+                    // a verified duplicate. Do not refuse this existing file.
+                    let before = snapshot(root);
+                    for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                        let out = run(root, args);
+                        assert!(out.status.success(), "{args:?}: {out:?}");
+                        assert_eq!(snapshot(root), before);
+                    }
+                    continue;
+                }
+                let retained = match ending {
+                    "no-final-lf" => original.strip_suffix(b"\n").unwrap().to_vec(),
+                    "extra-crlf" => [original.as_slice(), b"\r\n"].concat(),
+                    _ => original.clone(),
+                };
+                fs::write(&actual, &retained).unwrap();
+                let expected = format!("{adapter}/{alias}/SKILL.md: retained managed skill in a separate case-variant folder alongside existing canonical destination {adapter}/review-patch/SKILL.md.");
+                for drift in [false, true] {
+                    if drift {
+                        let source = root.join(".skillstencil/skills/review-patch.md");
+                        let mut body = fs::read(&source).unwrap();
+                        body.extend_from_slice(b"\nReview an additional compatibility case.\n");
+                        fs::write(source, body).unwrap();
+                    }
+                    let before = snapshot(root);
+                    for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                        let out = run(root, args);
+                        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+                        let error = String::from_utf8_lossy(&out.stderr);
+                        assert!(error.contains(&expected), "{out:?}");
+                        assert!(error.contains("Review and move the retained copy outside project skill folders before syncing. No files changed."), "{out:?}");
+                        assert_eq!(snapshot(root), before);
+                    }
+                }
+                // Complete-source init remains a no-op; the guard is on sync.
+                let before = snapshot(root);
+                assert!(run(root, &["init", "--apply"]).status.success());
+                assert_eq!(snapshot(root), before);
+                // Only the owner moves a retained copy. The next ordinary
+                // apply updates the canonical file, not the moved backup.
+                let moved = root.join("owner-retained-skill");
+                fs::rename(actual.parent().unwrap(), &moved).unwrap();
+                assert!(run(root, &["sync", "--apply"]).status.success());
+                assert!(run(root, &["doctor"]).status.success());
+                assert_ne!(fs::read(canonical).unwrap(), original);
+                assert_eq!(fs::read(moved.join("SKILL.md")).unwrap(), retained);
+            }
+        }
+    }
+}
+
+#[test]
+fn existing_case_pair_preserves_canonical_conflict_and_bounded_suffix_policy() {
+    for adapter in ADAPTERS {
+        for kind in ["unmanaged", "edited", "beyond-bound", "inline"] {
+            let fixture = Workspace::synced();
+            let root = &fixture.0;
+            let (actual, canonical, original, distinct) =
+                existing_case_pair(root, adapter, "Review-Patch");
+            if !distinct {
+                continue;
+            }
+            let expected = match kind {
+                "unmanaged" => {
+                    fs::write(&canonical, b"Manually maintained canonical skill.\n").unwrap();
+                    Some("unmanaged skill already exists")
+                }
+                "edited" => {
+                    let mut edited = original.clone();
+                    edited[0] = b'x';
+                    fs::write(&canonical, edited).unwrap();
+                    Some("managed skill changed")
+                }
+                "beyond-bound" => {
+                    let extra = [original.as_slice(), b"\n\n\n\n\n\n\n\n"].concat();
+                    fs::write(&actual, extra).unwrap();
+                    None
+                }
+                "inline" => {
+                    let line = original.split_inclusive(|b| *b == b'\n').last().unwrap();
+                    fs::write(&actual, [b"Example: ".as_slice(), line].concat()).unwrap();
+                    None
+                }
+                _ => unreachable!(),
+            };
+            let before = snapshot(root);
+            for args in [&["doctor"][..], &["sync"], &["sync", "--apply"]] {
+                let out = run(root, args);
+                if let Some(error) = expected {
+                    assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+                    assert!(
+                        String::from_utf8_lossy(&out.stderr).contains(error),
+                        "{out:?}"
+                    );
+                } else {
+                    assert!(out.status.success(), "{args:?}: {out:?}");
+                }
+                assert_eq!(snapshot(root), before);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_case_pair_with_unknown_stamp_preserves_prior_behavior() {
+    use std::os::unix::fs::PermissionsExt;
+    for adapter in ADAPTERS {
+        let fixture = Workspace::synced();
+        let root = &fixture.0;
+        let (actual, _, _, distinct) = existing_case_pair(root, adapter, "Review-Patch");
+        if !distinct {
+            continue;
+        }
+        let before = snapshot(root);
+        let old_permissions = fs::metadata(&actual).unwrap().permissions();
+        fs::set_permissions(&actual, fs::Permissions::from_mode(0)).unwrap();
+        // An elevated test process may still read this file. Choose the
+        // expected behavior from actual access, not UID or OS assumptions.
+        let readable = fs::File::open(&actual).is_ok();
+        let outputs =
+            [&["doctor"][..], &["sync"], &["sync", "--apply"]].map(|args| run(root, args));
+        let mode_after = fs::metadata(&actual).unwrap().permissions().mode();
+        fs::set_permissions(&actual, old_permissions).unwrap();
+        assert_eq!(mode_after & 0o777, 0);
+        assert_eq!(snapshot(root), before);
+        for out in outputs {
+            if readable {
+                assert_eq!(out.status.code(), Some(2), "{out:?}");
+                assert!(
+                    String::from_utf8_lossy(&out.stderr).contains("separate case-variant folder"),
+                    "{out:?}"
+                );
+            } else {
+                // This positive-only branch cannot infer a retained marker
+                // from unreadable content. Preserve previous behavior.
+                assert!(out.status.success(), "{out:?}");
+            }
         }
     }
 }
