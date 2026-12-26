@@ -1,6 +1,8 @@
 """Unix terminal acceptance tests: python3 tests/wizard_pty.py path/to/skillstencil."""
 import errno
 import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -19,11 +21,50 @@ import unittest
 BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstencil"
 
 
+class BulkReadBoundaries:
+    """Diagnostic-only exact read-end bit map, bounded to one synthetic MiB."""
+    LIMIT = 1024 * 1024
+
+    def __init__(self):
+        self.ends = bytearray((self.LIMIT + 8) // 8)
+        self.ends[0] = 1
+        self.count = 0
+        self.length = 0
+
+    def record(self, size):
+        self.count += 1
+        self.length += size
+        if self.length <= self.LIMIT:
+            self.ends[self.length // 8] |= 1 << (self.length % 8)
+
+    def has(self, offset):
+        return bool(self.ends[offset // 8] & (1 << (offset % 8)))
+
+    def around(self, offset):
+        cap = min(self.length, self.LIMIT)
+        if not 0 <= offset <= cap:
+            return None
+        # Exact byte offsets in the raw os.read stream, not normalized rows.
+        left = next((i for i in range(offset, max(-1, offset - 65537), -1)
+                     if self.has(i)), None)
+        right = next((i for i in range(offset + 1, min(cap, offset + 65536) + 1)
+                      if self.has(i)), None)
+        nearby = [i for i in range(max(0, offset - 64), min(cap, offset + 64) + 1)
+                  if self.has(i)]
+        return {"left_read_boundary": left, "right_read_boundary": right,
+                "on_read_boundary": self.has(offset), "nearby": nearby}
+
+
 class Terminal:
-    def __init__(self, root, command=None, env=None, size=None):
+    def __init__(self, root, command=None, env=None, size=None, output_processing=True):
         self.master, slave = pty.openpty()
         self.output = b""
+        self.bulk_boundaries = None
         try:
+            if not output_processing:
+                attrs = termios.tcgetattr(slave)
+                attrs[1] &= ~termios.OPOST
+                termios.tcsetattr(slave, termios.TCSANOW, attrs)
             if size is not None:
                 rows, columns = size
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -56,6 +97,13 @@ class Terminal:
             if not chunk:
                 raise AssertionError(f"no {marker!r}: {self.output!r}")
             self.output += chunk
+            if self.bulk_boundaries is not None:
+                self.bulk_boundaries.record(len(chunk))
+
+    def start_bulk_read_trace(self):
+        assert not self.output
+        self.bulk_initial_flags = termios.tcgetattr(self.master)[1]
+        self.bulk_boundaries = BulkReadBoundaries()
 
     def send(self, line):
         os.write(self.master, line.encode())
@@ -1510,6 +1558,122 @@ class Wizard(unittest.TestCase):
                     t.exit(2)
                 self.assertEqual(snapshot(self.root), changed)
 
+    def bulk_cli_oracle(self):
+        # Independent ordinary CLI over a disposable shadow. Do not run this
+        # before the original default PTY capture: timing is evidence too.
+        rule = "List the test results."
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "shadow"
+            shutil.copytree(self.root, shadow)
+            source = shadow / ".skillstencil/rules.md"
+            old = source.read_bytes()
+            self.assertTrue(old.endswith(b"\n"))
+            addition = ("- " + rule + "\n").encode()
+            source.write_bytes(old + addition)
+            before = snapshot(shadow)
+            result = subprocess.run([BIN, "sync"], cwd=shadow, capture_output=True,
+                                    timeout=15, check=True)
+            self.assertEqual(snapshot(shadow), before)
+        suffix = b"Preview: 131 change(s); nothing written. Repeat with --apply to write.\n"
+        self.assertTrue(result.stdout.endswith(suffix))
+        body = re.sub(rb"(?m)^create   ", b"create  ", result.stdout[:-len(suffix)])
+        source_diff = (f"update  .skillstencil/rules.md\n  @@ from line {old.count(bytes([10])) + 1} @@\n"
+                       .encode() + b"+" + addition)
+        expected = source_diff + body
+        self.assertEqual(expected.count(b"+x\n"), 128000)
+        self.assertEqual(len(self.diff_blocks(expected)), 132)
+        self.assertNotIn(b"\r", expected)
+        return expected
+
+    @staticmethod
+    def bulk_digest(data):
+        return None if data is None else {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    @staticmethod
+    def bulk_raw_body(raw, expected, flags):
+        opening = b"Full preview: 132 file change(s). Nothing written.\n"
+        footer = b"\nView files: v; find: v TEXT."
+        if flags & termios.OPOST and flags & termios.ONLCR:
+            opening, footer = (opening.replace(b"\n", b"\r\n"),
+                               footer.replace(b"\n", b"\r\n"))
+            expected = expected.replace(b"\n", b"\r\n")
+        start = raw.find(opening)
+        if start < 0:
+            return None, expected, None
+        start += len(opening)
+        end = raw.find(footer, start)
+        return (None, expected, start) if end < 0 else (raw[start:end], expected, start)
+
+    @staticmethod
+    def bulk_byte_difference(actual, expected, start=None, boundaries=None):
+        if actual is None:
+            return None
+        if actual == expected:
+            return {"exact": True}
+        first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                     min(len(actual), len(expected)))
+        tail = next((i for i, (a, b) in enumerate(zip(reversed(actual), reversed(expected))) if a != b),
+                    min(len(actual), len(expected)))
+        raw_offset = None if start is None else start + first
+        return {"exact": False, "first_body_offset": first, "matching_suffix_bytes": tail,
+                "window_start_body_offset": max(0, first-32),
+                "actual_hex": actual[max(0, first-32):first+32].hex(),
+                "expected_hex": expected[max(0, first-32):first+32].hex(),
+                "raw_stream_offset": raw_offset,
+                "read_boundaries": (None if raw_offset is None or boundaries is None
+                                    else boundaries.around(raw_offset))}
+
+    def bulk_capture_evidence(self, t, full, expected, final_flags=None):
+        # Failure-only diagnostics. No normalization or alternate capture
+        # can turn the unchanged original assertions into a pass.
+        raw = t.output
+        trace = t.bulk_boundaries
+        flags = t.bulk_initial_flags
+        evidence = {"raw": self.bulk_digest(raw), "logical": self.bulk_digest(full),
+                    "logical_oracle": self.bulk_digest(expected), "start_oflag": flags,
+                    "failure_oflag": (termios.tcgetattr(t.master)[1] if final_flags is None else final_flags),
+                    "OPOST": bool(flags & termios.OPOST), "ONLCR": bool(flags & termios.ONLCR),
+                    "read_count": trace.count, "read_bytes": trace.length,
+                    "boundary_bitmap_limit": trace.LIMIT, "all_read_offsets_captured": trace.length <= trace.LIMIT,
+                    "raw_counts": {"tokens": raw.count(b"+x"), "normal_crlf": raw.count(b"+x\r\n"),
+                                   "lf": raw.count(b"+x\n"), "double_crlf": raw.count(b"+x\r\r\n"),
+                                   "CR": raw.count(b"\r"), "LF": raw.count(b"\n")},
+                    "head_hex": raw[:96].hex(), "tail_hex": raw[-96:].hex()}
+        if len(raw) > trace.LIMIT:
+            return evidence
+        markers = {mark.decode(): raw.find(mark)
+                   for mark in (b"Full preview:", b"View files:", b"Write 132 files?")}
+        evidence["marker_context"] = {
+            mark: None if offset < 0 else {"offset": offset,
+                "hex": raw[max(0, offset-16):offset+48].hex(),
+                "read_boundaries": trace.around(offset)}
+            for mark, offset in markers.items()}
+        if expected is None:
+            return evidence
+        body, expected_raw, start = self.bulk_raw_body(raw, expected, flags)
+        evidence.update({"raw_body": self.bulk_digest(body), "raw_oracle": self.bulk_digest(expected_raw),
+                         "raw_body_start": start,
+                         "raw_difference": self.bulk_byte_difference(body, expected_raw, start, trace),
+                         "logical_difference": self.bulk_byte_difference(full, expected)})
+        if body is not None:
+            evidence["raw_body_counts"] = {"tokens": body.count(b"+x"),
+                                           "normal_crlf": body.count(b"+x\r\n"),
+                                           "lf": body.count(b"+x\n"),
+                                           "double_crlf": body.count(b"+x\r\r\n")}
+        def counts(data):
+            if data is None:
+                return {}
+            headers = list(re.finditer(rb"(?m)^(?:create|update)  ([^\n]+)\n", data))
+            return {m.group(1): data[m.end():headers[i+1].start()
+                       if i+1 < len(headers) else len(data)].count(b"+x\n")
+                    for i, m in enumerate(headers)}
+        actual_counts, expected_counts = counts(full), counts(expected)
+        bad = [(name.decode("ascii", "backslashreplace")[:160], actual_counts.get(name), count)
+               for name, count in expected_counts.items() if actual_counts.get(name) != count]
+        evidence["path_row_mismatches"] = bad[:16]
+        evidence["path_row_mismatch_total"] = len(bad)
+        return evidence
+
     def test_paging_page_limit_falls_back_to_read_only_summary_and_full_patch(self):
         self.large_plan_fixture(64)
         # Each generated copy has over 1000 short logical lines. More than
@@ -1536,15 +1700,104 @@ class Wizard(unittest.TestCase):
             self.assertNotIn(b"[y/N]", t.output)
             self.assertEqual(snapshot(self.root), before)
             t.output = b""
+            t.start_bulk_read_trace()
             t.send("a\n")
-            full = self.full_patch_payload(t, 132)
-            self.assertEqual(len(self.diff_blocks(full)), 132)
-            self.assertGreater(full.count(b"+x\n"), 128000 - 1)
+            full = None
+            try:
+                full = self.full_patch_payload(t, 132)
+                self.assertEqual(len(self.diff_blocks(full)), 132)
+                self.assertGreater(full.count(b"+x\n"), 128000 - 1)
+            except (AssertionError, ValueError):
+                try:
+                    final_flags = termios.tcgetattr(t.master)[1]
+                    expected = None
+                    try:
+                        expected = self.bulk_cli_oracle()
+                    except Exception as oracle_error:
+                        print(f"PTY_BULK_ORACLE_ERROR {type(oracle_error).__name__}", flush=True)
+                    evidence = self.bulk_capture_evidence(t, full, expected, final_flags)
+                    print("PTY_BULK_FAILURE " + json.dumps(evidence, sort_keys=True), flush=True)
+                except Exception as diagnostic_error:
+                    print(f"PTY_BULK_DIAGNOSTIC_ERROR {type(diagnostic_error).__name__}", flush=True)
+                raise
+            finally:
+                t.bulk_boundaries = None
             self.assertEqual(snapshot(self.root), before)
             t.send("\n")
             t.until("Cancelled. Nothing written.")
             t.exit()
         self.assertEqual(snapshot(self.root), before)
+
+    def test_paging_page_limit_transport_control_opost_off(self):
+        # Separate actual CLI control, not a retry or waiver of the default.
+        self.large_plan_fixture(64)
+        for index in range(64):
+            self.put(f".skillstencil/skills/review-{index:02}.md", "x\n" * 1000)
+        before = snapshot(self.root)
+        expected = self.bulk_cli_oracle()
+        with Terminal(self.root, size=(12, 32), output_processing=False) as t:
+            self.start(t, "List the test results.")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            t.until("Review first [a/v/m/e/N]:", timeout=15)
+            self.assertIn(b"Paged preview unavailable within its memory and page limits.", t.output)
+            self.assertNotIn(b"[y/N]", t.output)
+            t.output = b""
+            t.start_bulk_read_trace()
+            t.send("a\n")
+            full = self.full_patch_payload(t, 132)
+            raw = t.output
+            self.assertFalse(t.bulk_initial_flags & termios.OPOST)
+            self.assertFalse(termios.tcgetattr(t.master)[1] & termios.OPOST)
+            body, expected_raw, start = self.bulk_raw_body(raw, expected, t.bulk_initial_flags)
+            evidence = self.bulk_capture_evidence(t, full, expected)
+            print("PTY_BULK_OPOST_OFF_CONTROL " + json.dumps(evidence, sort_keys=True), flush=True)
+            self.assertIsNotNone(start)
+            self.assertNotIn(b"\r", raw)
+            self.assertTrue(body == expected_raw == expected)
+            self.assertTrue(full == expected)
+            self.assertEqual(len(self.diff_blocks(full)), 132)
+            self.assertEqual(full.count(b"+x\n"), 128000)
+            self.assertEqual(snapshot(self.root), before)
+            t.bulk_boundaries = None
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_paging_page_limit_transport_control_writer(self):
+        # Known LF-only bytes from a simple unrelated process. One fixed
+        # write schedule in each output mode; no green-fishing stress loop.
+        writer = ("import os,sys\n"
+                  "data=b'+x\\n'*128000+b'TRANSPORT-END\\n'\n"
+                  "for offset in range(0,len(data),4093):\n"
+                  "    remaining=memoryview(data)[offset:offset+4093]\n"
+                  "    while remaining:\n"
+                  "        n=os.write(1,remaining)\n"
+                  "        if n<=0: raise OSError('zero write')\n"
+                  "        remaining=remaining[n:]\n"
+                  "sys.stdin.buffer.readline()\n")
+        expected = b"+x\n" * 128000
+        for post in (True, False):
+            with self.subTest(post=post), Terminal(self.root, [sys.executable, "-c", writer],
+                                                  size=(12, 32), output_processing=post) as t:
+                t.start_bulk_read_trace()
+                flags = t.bulk_initial_flags
+                self.assertEqual(bool(flags & termios.OPOST), post)
+                if post:
+                    self.assertTrue(flags & termios.ONLCR)
+                t.until("TRANSPORT-END", timeout=15)
+                raw = t.output.split(b"TRANSPORT-END", 1)[0]
+                wanted = expected.replace(b"\n", b"\r\n") if post else expected
+                evidence = {"oflag": flags, "raw": self.bulk_digest(raw),
+                            "oracle": self.bulk_digest(wanted), "reads": t.bulk_boundaries.count,
+                            "difference": self.bulk_byte_difference(raw, wanted, 0, t.bulk_boundaries)}
+                print("PTY_BULK_WRITER_CONTROL " + json.dumps(evidence, sort_keys=True), flush=True)
+                self.assertTrue(raw == wanted)
+                t.bulk_boundaries = None
+                t.send("\n")
+                t.exit()
 
     def test_paging_does_not_change_small_or_noninteractive_preview(self):
         with Terminal(self.root, size=(12, 32)) as t:
