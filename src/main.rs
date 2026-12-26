@@ -293,8 +293,11 @@ fn run() -> Result<u8, String> {
                         !arg.is_empty()
                             && !matches!(
                                 arg.to_str(),
-                                Some("--root" | "--apply" | "--print" | "--json" | "--help" | "-h")
+                                Some("--root" | "--apply" | "--print" | "--help" | "-h")
                             )
+                            // Only doctor recognizes --json as an option; the
+                            // other commands retain that literal root value.
+                            && !(command == "doctor" && arg == "--json")
                     })
                     .ok_or(
                         "--root needs a directory (e.g. --root ./project). \

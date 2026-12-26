@@ -1,12 +1,14 @@
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicUsize, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+const CREATE_ATTEMPTS: usize = 64;
 const TARGETS: &[&str] = &[
     "AGENTS.md",
     "CLAUDE.md",
@@ -22,13 +24,33 @@ struct Repo(PathBuf);
 
 impl Repo {
     fn new() -> Self {
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "skillstencil-doctor-json-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
-        Self(root)
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        Self::create_at(&parent, stamp, &NEXT).unwrap()
+    }
+
+    fn create_at(parent: &Path, stamp: u128, next: &AtomicUsize) -> io::Result<Self> {
+        // Do not reuse stale fixtures if a PID and timestamp repeat.
+        // Exclusive directory creation is the only successful allocation.
+        for _ in 0..CREATE_ATTEMPTS {
+            let id = next.fetch_add(1, Ordering::Relaxed);
+            let root = parent.join(format!(
+                "skillstencil-doctor-json-{}-{stamp}-{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&root) {
+                Ok(()) => return Ok(Self(root)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique doctor JSON test directory",
+        ))
     }
 
     fn run(&self, args: &[&str], code: i32) -> Output {
@@ -358,4 +380,66 @@ fn only_doctor_accepts_json_and_help_does_not_read_a_project() {
         .unwrap()
         .contains("\"changes\":5"));
     assert_eq!(repo.snapshot(), before);
+}
+
+#[test]
+fn only_doctor_reserves_json_as_an_option_named_root() {
+    let repo = Repo::new();
+    fs::create_dir(repo.0.join("--json")).unwrap();
+    let before = repo.snapshot();
+    for command in ["init", "connect"] {
+        let bare = repo.run(&[command, "--root", "--json"], 0);
+        let explicit = repo.run(&[command, "--root", "./--json"], 0);
+        assert_eq!(bare.stdout, explicit.stdout);
+        assert_eq!(bare.stderr, explicit.stderr);
+        assert_eq!(repo.snapshot(), before);
+    }
+    // The old root-value spelling is still usable for real, applied commands.
+    repo.run(&["init", "--root", "--json", "--apply"], 0);
+    let before = repo.snapshot();
+    for args in [&[][..], &["--print", "AGENTS.md"][..]] {
+        let mut bare_args = vec!["sync", "--root", "--json"];
+        bare_args.extend_from_slice(args);
+        let mut explicit_args = vec!["sync", "--root", "./--json"];
+        explicit_args.extend_from_slice(args);
+        let bare = repo.run(&bare_args, 0);
+        let explicit = repo.run(&explicit_args, 0);
+        assert_eq!(bare.stdout, explicit.stdout);
+        assert_eq!(bare.stderr, explicit.stderr);
+        assert_eq!(repo.snapshot(), before);
+    }
+    let error = repo.run(&["doctor", "--root", "--json"], 2);
+    assert!(error.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&error.stderr).contains("--root needs a directory"));
+    let report = repo.run(&["doctor", "--json", "--root", "./--json"], 1);
+    assert!(String::from_utf8_lossy(&report.stdout).contains("\"changes\":5"));
+    assert_eq!(repo.snapshot(), before);
+}
+
+#[test]
+fn fixture_allocator_retries_existing_directory_and_bounds_collisions() {
+    let parent = Repo::new();
+    let stamp = 42;
+    let first = AtomicUsize::new(0);
+    let occupied: Vec<_> = (0..CREATE_ATTEMPTS)
+        .map(|_| Repo::create_at(&parent.0, stamp, &first).unwrap())
+        .collect();
+    occupied[0].put("sentinel.txt", b"Keep the occupied fixture unchanged.");
+    let before = parent.snapshot();
+    let next = AtomicUsize::new(0);
+    let error = Repo::create_at(&parent.0, stamp, &next).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(next.load(Ordering::Relaxed), CREATE_ATTEMPTS);
+    assert_eq!(parent.snapshot(), before);
+    let allocated = Repo::create_at(&parent.0, stamp, &next).unwrap();
+    assert!(occupied.iter().all(|repo| repo.0 != allocated.0));
+    drop(allocated);
+    assert_eq!(parent.snapshot(), before);
+    let next = AtomicUsize::new(0);
+    let error = Repo::create_at(&parent.0.join("missing"), stamp, &next)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(next.load(Ordering::Relaxed), 1);
+    assert_eq!(parent.snapshot(), before);
 }

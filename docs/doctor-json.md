@@ -9,6 +9,8 @@ agent, account, or network connection.
 skillstencil doctor --root ./project --json
 ```
 
+If the project folder is named `--json`, use `--root ./--json`.
+
 Standard output contains one UTF-8 JSON object followed by a newline when the
 exit status is `0` (current) or `1` (drift). A report has this shape (example
 for a profile with no skills; byte counts depend on the contents):
