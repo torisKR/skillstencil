@@ -1,10 +1,11 @@
 //! Real CLI regression: a one-line skill insertion plus its refreshed stamp
 //! should not depict the unchanged body as removed and added.
 use std::{
-    collections::BTreeMap,
-    fs,
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,6 +15,8 @@ const TARGETS: [&str; 2] = [
     ".claude/skills/review-patch/SKILL.md",
 ];
 const INSERTED: &str = "New task: focus on input examples.";
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+const CREATE_ATTEMPTS: usize = 64;
 
 struct Project(PathBuf);
 
@@ -23,12 +26,30 @@ impl Project {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
-            "skillstencil-diff-shift-{}-{stamp}",
-            std::process::id()
-        ));
-        fs::create_dir(&root).unwrap();
-        Self(root)
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        Self::create_at(&parent, stamp, &NEXT).unwrap()
+    }
+
+    fn create_at(parent: &Path, stamp: u128, next: &AtomicUsize) -> io::Result<Self> {
+        // Integration tests share a PID and may observe the same wall-clock
+        // tick. Add a process-local sequence even when the timestamp repeats.
+        // Never reuse or remove an existing directory; retry only collisions.
+        for _ in 0..CREATE_ATTEMPTS {
+            let id = next.fetch_add(1, Ordering::Relaxed);
+            let root = parent.join(format!(
+                "skillstencil-diff-shift-{}-{stamp}-{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&root) {
+                Ok(()) => return Ok(Self(root)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique diff preview test directory",
+        ))
     }
 
     fn put(&self, relative: &str, data: &str) {
@@ -72,6 +93,75 @@ impl Drop for Project {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn fixture_directories_are_unique_even_with_the_same_timestamp() {
+    // Force the same timestamp and an existing first candidate in a disposable
+    // nested fixture, without depending on the host clock's resolution.
+    let parent = Project::new();
+    let stamp = 42;
+    let first_counter = AtomicUsize::new(0);
+    let occupied = Project::create_at(&parent.0, stamp, &first_counter).unwrap();
+    occupied.put("sentinel.txt", "Keep the first fixture's bytes.");
+    let occupied_bytes = occupied.snapshot();
+
+    // A fresh local counter deliberately encounters the occupied path once.
+    // Hold every returned directory alive until all parallel allocations finish.
+    let next = AtomicUsize::new(0);
+    const THREADS: usize = 16;
+    let projects = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| scope.spawn(|| Project::create_at(&parent.0, stamp, &next).unwrap()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let paths: BTreeSet<_> = projects.iter().map(|p| &p.0).collect();
+    assert_eq!(paths.len(), THREADS);
+    assert!(!paths.contains(&occupied.0));
+    assert_eq!(next.load(Ordering::Relaxed), THREADS + 1);
+
+    for (index, project) in projects.iter().enumerate() {
+        project.put("marker.txt", &format!("Fixture {index}"));
+    }
+    for (index, project) in projects.iter().enumerate() {
+        assert_eq!(
+            fs::read_to_string(project.0.join("marker.txt")).unwrap(),
+            format!("Fixture {index}")
+        );
+    }
+    assert_eq!(occupied.snapshot(), occupied_bytes);
+    drop(projects);
+    assert_eq!(occupied.snapshot(), occupied_bytes);
+    assert_eq!(fs::read_dir(&parent.0).unwrap().count(), 1);
+}
+
+#[test]
+fn fixture_directory_retries_are_bounded_and_other_errors_are_not_retried() {
+    let parent = Project::new();
+    let stamp = 42;
+    let first_counter = AtomicUsize::new(0);
+    let occupied: Vec<_> = (0..CREATE_ATTEMPTS)
+        .map(|_| Project::create_at(&parent.0, stamp, &first_counter).unwrap())
+        .collect();
+    let next = AtomicUsize::new(0);
+    let error = Project::create_at(&parent.0, stamp, &next).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(next.load(Ordering::Relaxed), CREATE_ATTEMPTS);
+    assert_eq!(fs::read_dir(&parent.0).unwrap().count(), CREATE_ATTEMPTS);
+    assert!(occupied.iter().all(|p| p.0.is_dir()));
+
+    let next = AtomicUsize::new(0);
+    let error = Project::create_at(&parent.0.join("missing"), stamp, &next)
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(next.load(Ordering::Relaxed), 1);
+    drop(occupied);
+    assert_eq!(fs::read_dir(&parent.0).unwrap().count(), 0);
 }
 
 #[test]
