@@ -22,6 +22,7 @@ Optional commands for automation and agent-assisted setup:
 Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
        skillstencil sync [--root DIR] --print PATH
        skillstencil doctor [--root DIR]
+       skillstencil doctor [--root DIR] --json
 
   connect  Preview project-local setup skill files.
   init     Preview editable starter files in .skillstencil/.
@@ -57,6 +58,8 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
     let apply_usage = if can_apply { " [--apply]" } else { "" };
     let print_usage = if command == "sync" {
         "\n       skillstencil sync [--root DIR] --print PATH"
+    } else if command == "doctor" {
+        "\n       skillstencil doctor [--root DIR] --json"
     } else {
         ""
     };
@@ -73,6 +76,11 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
         println!("                Cannot combine with --apply.");
         println!("                Shell redirection can overwrite files; redirect only to a");
         println!("                separate file, never to a project source or output.");
+    }
+    if command == "doctor" {
+        println!("  --json      Output a versioned JSON report with file paths, statuses and byte counts.");
+        println!("              Exit codes stay the same. Advisory notes and errors use stderr.");
+        println!("              On exit 2, no complete JSON report is available.");
     }
     println!("  -h, --help  Show help for this command.");
 }
@@ -265,6 +273,7 @@ fn run() -> Result<u8, String> {
     let mut dir = None;
     let mut apply = false;
     let mut print_path = None;
+    let mut doctor_json = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--apply") if !apply && can_apply => apply = true,
@@ -276,6 +285,7 @@ fn run() -> Result<u8, String> {
                     .ok_or("--print needs an exact planned output path (e.g. AGENTS.md)")?;
                 print_path = Some(value);
             }
+            Some("--json") if command == "doctor" && !doctor_json => doctor_json = true,
             Some("--root") if dir.is_none() => {
                 let value = args
                     .next()
@@ -283,7 +293,7 @@ fn run() -> Result<u8, String> {
                         !arg.is_empty()
                             && !matches!(
                                 arg.to_str(),
-                                Some("--root" | "--apply" | "--print" | "--help" | "-h")
+                                Some("--root" | "--apply" | "--print" | "--json" | "--help" | "-h")
                             )
                     })
                     .ok_or(
@@ -330,6 +340,12 @@ fn run() -> Result<u8, String> {
     if command == "doctor" {
         // The status remains a drift check; advisory compatibility notes are not failures.
         let _ = doctor::codex_notes(&root, &plan, &mut io::stderr().lock());
+        if doctor_json {
+            let mut out = io::stdout().lock();
+            let code = doctor::json_report(&plan, &mut out).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            return Ok(code);
+        }
     }
     let mut changes = 0;
     for t in &plan {
