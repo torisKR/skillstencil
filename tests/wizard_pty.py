@@ -1,5 +1,10 @@
 """Unix terminal acceptance tests: python3 tests/wizard_pty.py path/to/skillstencil."""
+import base64
+from collections import deque
 import errno
+import hashlib
+import json
+from itertools import islice
 import fcntl
 import os
 from pathlib import Path
@@ -20,10 +25,23 @@ BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstenc
 
 
 class Terminal:
-    def __init__(self, root, command=None, env=None, size=None):
+    def __init__(self, root, command=None, env=None, size=None,
+                 *, page_diagnostic=None, opost_off=False):
         self.master, slave = pty.openpty()
         self.output = b""
+        self.page_diagnostic = page_diagnostic
+        self.page_index = 1
+        self.page_reads = []
+        self.page_recent_reads = deque(maxlen=128) if page_diagnostic is not None else None
+        self.page_read_count = 0
+        self.page_initial_oflag = None
         try:
+            if page_diagnostic is not None:
+                attrs = termios.tcgetattr(slave)
+                if opost_off:
+                    attrs[1] &= ~termios.OPOST
+                    termios.tcsetattr(slave, termios.TCSANOW, attrs)
+                self.page_initial_oflag = termios.tcgetattr(slave)[1]
             if size is not None:
                 rows, columns = size
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -55,6 +73,17 @@ class Terminal:
                 chunk = b""
             if not chunk:
                 raise AssertionError(f"no {marker!r}: {self.output!r}")
+            if self.page_diagnostic is not None:
+                if not self.output:
+                    self.page_reads.clear()
+                    self.page_recent_reads.clear()
+                    self.page_read_count = 0
+                self.page_read_count += 1
+                event = (len(self.output), len(chunk))
+                if len(self.page_reads) < 128:
+                    self.page_reads.append(event)
+                else:
+                    self.page_recent_reads.append(event)
             self.output += chunk
 
     def send(self, line):
@@ -1013,7 +1042,115 @@ class Wizard(unittest.TestCase):
         self.assertEqual(snapshot(self.root), before)
         return payload
 
+    def diagnostic_page_oracle(self):
+        # Independent actual non-PTY CLI output on the synthetic long UTF-8
+        # fixture. Only the documented update-header spacing differs in the
+        # wizard; do not remove or normalize any other bytes.
+        before = snapshot(self.root)
+        raw = self.command("sync")
+        self.assertEqual(snapshot(self.root), before)
+        trailer = (b"current  .skillstencil/generated.tsv\n"
+                   b"Preview: 2 change(s); nothing written. Repeat with --apply to write.\n")
+        self.assertTrue(raw.endswith(trailer))
+        body = raw[:-len(trailer)]
+        self.assertEqual(re.findall(rb"(?m)^update   (.+)$", body),
+                         [b"AGENTS.md", b"CLAUDE.md"])
+        logical = re.sub(rb"(?m)^update   ", b"update  ", body)
+        self.assertNotIn(b"\r", logical)
+        logical.decode("utf-8", errors="strict")
+        # Independent page construction on byte offsets, including strict
+        # UTF-8 character boundaries. This is an oracle, never a normalization
+        # or fallback for the original read_page assertions.
+        ends = []
+        start = 0
+        while start < len(logical):
+            end = min(start + 2048, len(logical))
+            while end < len(logical) and logical[end] & 0xc0 == 0x80:
+                end -= 1
+            rows = [m.end() for m in re.finditer(b"\n", logical[start:end])]
+            if len(rows) >= 12:
+                end = start + rows[11]
+            self.assertGreater(end, start)
+            ends.append(end)
+            start = end
+        return logical, ends
+
+    def diagnostic_frame(self, oracle, index):
+        logical, ends = oracle
+        start = 0 if index == 1 else ends[index - 2]
+        end = ends[index - 1]
+        payload = logical[start:end]
+        previous = b", continued from previous page" if start and logical[start - 1] != 10 else b""
+        following = b", continues on next page" if end < len(logical) and not payload.endswith(b"\n") else b""
+        return (b"Page %d/%d (%d bytes%s%s):\n" %
+                (index, len(ends), len(payload), previous, following)
+                + payload + (b"" if payload.endswith(b"\n") else b"\n")
+                + b"\nPage review [Enter: "
+                + (b"finish" if index == len(ends) else b"next")
+                + b", b: back, g N: seen, a: all, r: review menu, e: edit, q: cancel]:")
+
+    @staticmethod
+    def diagnostic_digest(data):
+        return hashlib.sha256(data).hexdigest()
+
+    def report_page_failure(self, t):
+        # Emit complete bounded synthetic frame evidence only on an actual
+        # strict page-reader failure. Keep the untouched raw capture and the
+        # single-normalized comparison separately; never use either to pass.
+        expected = self.diagnostic_frame(t.page_diagnostic, t.page_index)
+        raw = t.output
+        prefix = b"Page %d/%d " % (t.page_index, len(t.page_diagnostic[1]))
+        start = raw.find(prefix)
+        last = raw.find(self.PAGE_MENU.encode(), start) if start >= 0 else -1
+        observed = raw[start:last + len(self.PAGE_MENU)] if last >= 0 else raw
+        try:
+            flags = termios.tcgetattr(t.master)[1]
+        except (OSError, termios.error):
+            flags = None
+        translated = (expected.replace(b"\n", b"\r\n")
+                      if t.page_initial_oflag & termios.OPOST
+                      and t.page_initial_oflag & termios.ONLCR else expected)
+        mismatch = next((i for i, pair in enumerate(zip(observed, translated))
+                         if pair[0] != pair[1]), min(len(observed), len(translated)))
+        normalized = observed.replace(b"\r\n", b"\n") if len(observed) <= 8192 else None
+        evidence = {
+            "platform": sys.platform, "index": t.page_index, "count": len(t.page_diagnostic[1]),
+            "initial_oflag": t.page_initial_oflag, "failure_oflag": flags,
+            "opost": bool(t.page_initial_oflag & termios.OPOST),
+            "onlcr": bool(t.page_initial_oflag & termios.ONLCR),
+            "raw_capture_bytes": len(raw), "raw_capture_sha": self.diagnostic_digest(raw),
+            "frame_start": start, "frame_end_marker": last,
+            "read_count": t.page_read_count, "first_read_offsets_lengths": t.page_reads,
+            "recent_read_offsets_lengths": list(t.page_recent_reads),
+            "observed_bytes": len(observed), "observed_sha": self.diagnostic_digest(observed),
+            "logical_expected_sha": self.diagnostic_digest(expected),
+            "transport_expected_bytes": len(translated), "transport_expected_sha": self.diagnostic_digest(translated),
+            "logical_oracle_sha": self.diagnostic_digest(t.page_diagnostic[0]),
+            "transport_expectation_matches_observed": observed == translated,
+            "oracle_body_matches_single_normalized_frame": normalized == expected if normalized is not None else None,
+            "raw_cr_count": observed.count(b"\r"), "raw_lf_count": observed.count(b"\n"),
+            "raw_cr_offsets": list(islice((i for i, c in enumerate(observed) if c == 13), 256)),
+            "raw_lf_offsets": list(islice((i for i, c in enumerate(observed) if c == 10), 256)),
+            "first_transport_difference": mismatch,
+            "observed_near_difference_hex": observed[max(0, mismatch - 20):mismatch + 40].hex(),
+            "expected_near_difference_hex": translated[max(0, mismatch - 20):mismatch + 40].hex(),
+            "raw_capture_b64": base64.b64encode(raw).decode() if len(raw) <= 8192 else None,
+            "expected_transport_b64": base64.b64encode(translated).decode(),
+        }
+        print("PTY_PAGE_DIAGNOSTIC " + json.dumps(evidence, sort_keys=True), flush=True)
+
     def read_page(self, t):
+        try:
+            return self.read_page_strict(t)
+        except (AssertionError, UnicodeDecodeError):
+            if t.page_diagnostic is not None:
+                try:
+                    self.report_page_failure(t)
+                except Exception as diagnostic_error:
+                    print(f"PTY_PAGE_DIAGNOSTIC_ERROR {diagnostic_error!r}", flush=True)
+            raise
+
+    def read_page_strict(self, t):
         t.until(self.PAGE_MENU)
         output = t.output.replace(b"\r\n", b"\n")
         headers = list(self.PAGE_HEADER.finditer(output))
@@ -1038,6 +1175,8 @@ class Wizard(unittest.TestCase):
         return index, count, payload, previous, following
 
     def next_page(self, t, current):
+        if t.page_diagnostic is not None:
+            t.page_index = current[0] + 1
         t.output = b""
         t.send("\n")
         new = self.read_page(t)
@@ -1319,8 +1458,10 @@ class Wizard(unittest.TestCase):
         self.assertIn("\ufeff- 가🙂".encode(), expected)
         self.assertIn("\ufeff- 나🙃".encode(), expected)
         self.assertNotIn(b"\r", expected)  # The original diff's documented LF output.
+        oracle = self.diagnostic_page_oracle()
+        self.assertEqual(oracle[0], expected)
         # Explicit a from a middle page restarts the *entire* old full patch.
-        with Terminal(self.root, size=(24, 80)) as t:
+        with Terminal(self.root, size=(24, 80), page_diagnostic=oracle) as t:
             self.start(t, "")
             t.until(self.PAGING_SUMMARY)
             t.output = b""
@@ -1338,7 +1479,7 @@ class Wizard(unittest.TestCase):
         self.assertEqual(snapshot(self.root), before)
         # Sequential review covers every exact byte, including mid-line
         # fragments. Each individual payload decodes as strict UTF-8.
-        with Terminal(self.root, size=(12, 32)) as t:
+        with Terminal(self.root, size=(12, 32), page_diagnostic=oracle) as t:
             self.start(t, "")
             t.until(self.PAGING_SUMMARY)
             t.output = b""
@@ -1357,6 +1498,49 @@ class Wizard(unittest.TestCase):
             self.assertIn(new_source.encode(), data)
             self.assertNotIn(b"\n", data.replace(b"\r\n", b""))
         self.command("doctor")
+
+    def test_paging_long_utf8_transport_without_output_postprocessing(self):
+        self.put(".skillstencil/rules.md", "\ufeff- " + "가🙂" * 2000 + "\r\n")
+        self.put(".skillstencil/skills.tsv", "# Empty catalog.\r\n")
+        for path in ("AGENTS.md", "CLAUDE.md"):
+            self.put(path, "\ufeff# Handwritten 팀 notes\r\n")
+        self.command("sync", "--apply")
+        self.put(".skillstencil/rules.md", "\ufeff- " + "나🙃" * 2000 + "\r\n")
+        before = snapshot(self.root)
+        oracle = self.diagnostic_page_oracle()
+        with Terminal(self.root, size=(12, 32), page_diagnostic=oracle, opost_off=True) as t:
+            self.assertFalse(t.page_initial_oflag & termios.OPOST)
+            self.start(t, "")
+            t.until(self.PAGING_SUMMARY)
+            t.output = b""
+            t.send("p\n")
+            pages = [self.read_page(t)]
+            while True:
+                index = pages[-1][0]
+                frame = self.diagnostic_frame(oracle, index)
+                # Require exact raw bytes for the complete frame including
+                # framing. No CR normalization is used for this assertion.
+                try:
+                    offset = t.output.index(frame.split(b"\n", 1)[0])
+                    self.assertEqual(t.output[offset:offset + len(frame)], frame)
+                except (AssertionError, ValueError):
+                    self.report_page_failure(t)
+                    raise
+                if index == pages[-1][1]:
+                    break
+                pages.append(self.next_page(t, pages[-1]))
+                self.assertEqual(snapshot(self.root), before)
+            self.assertEqual(b"".join(p[2] for p in pages), oracle[0])
+            self.finish_paging(t, 2, before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+        print("PTY_PAGE_OPOST_OFF_CONTROL " + json.dumps({
+            "pages": len(pages), "oflag": t.page_initial_oflag,
+            "body_bytes": len(oracle[0]), "body_sha": self.diagnostic_digest(oracle[0]),
+            "raw_frame_equality": True,
+        }, sort_keys=True), flush=True)
 
     def test_paging_edit_restarts_review_and_cancel_eof_never_write(self):
         self.large_plan_fixture(8)
