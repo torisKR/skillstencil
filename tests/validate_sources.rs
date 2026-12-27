@@ -449,3 +449,185 @@ fn fresh_snapshot_preserves_no_op_and_detects_file_and_directory_changes() {
     assert_ne!(after, stamped);
     assert_eq!(r.snapshot(), after);
 }
+
+#[test]
+fn list_reports_only_sorted_validated_ids_and_keeps_the_default_summary() {
+    for count in [0, 1, 64] {
+        for (bom, eol) in [("", "\n"), ("\u{feff}", "\r\n")] {
+            let r = Repo::new();
+            r.put(
+                RULES,
+                format!("{bom}# Team rules{eol}- Private rule text.{eol}").as_bytes(),
+            );
+            let mut catalog = format!("{bom}# Team catalog{eol}");
+            let mut expected_ids = String::new();
+            for i in (0..count).rev() {
+                let id = format!("guide-{i:02}");
+                catalog.push_str(&format!("{id}\tDescription text {i}.{eol}"));
+                r.put(
+                    &format!(".skillstencil/skills/{id}.md"),
+                    format!("{bom}# Private body {i}{eol}- Review tests.{eol}").as_bytes(),
+                );
+            }
+            for i in 0..count {
+                expected_ids.push_str(&format!("skill  guide-{i:02}\n"));
+            }
+            r.put(CATALOG, catalog.as_bytes());
+            r.put(".skillstencil/skills/not-listed.md", b"");
+            let before = r.snapshot();
+            let plain = r.run(&["validate"], 0);
+            assert!(plain.stderr.is_empty());
+            assert_eq!(
+                String::from_utf8(plain.stdout.clone()).unwrap(),
+                format!("Source profile valid: {count} listed skill(s). Generated file drift was not checked; use skillstencil doctor (keep any --root argument).\n")
+            );
+            expected_ids.push_str(std::str::from_utf8(&plain.stdout).unwrap());
+            let listed = r.run(&["validate", "--list"], 0);
+            assert_eq!(listed.stdout, expected_ids.as_bytes());
+            assert!(listed.stderr.is_empty());
+            assert_eq!(r.snapshot(), before);
+            for path in ["AGENTS.md", "CLAUDE.md", INDEX, ".agents", ".claude"] {
+                assert!(!r.0.join(path).exists(), "{path}");
+            }
+        }
+    }
+}
+
+#[test]
+fn list_is_source_only_and_never_reports_a_partial_success() {
+    let r = Repo::new();
+    r.run(&["init", "--empty", "--apply"], 0);
+    r.put(RULES, VALID_RULES);
+    r.put(
+        CATALOG,
+        b"z-last\tReview release behavior.\na-first\tReview test results.\n",
+    );
+    r.put(
+        ".skillstencil/skills/a-first.md",
+        b"Review offline tests.\n",
+    );
+    r.put(".skillstencil/skills/z-last.md", b"Review release notes.\n");
+    let expected = concat!(
+        "skill  a-first\n",
+        "skill  z-last\n",
+        "Source profile valid: 2 listed skill(s). Generated file drift was not checked; use skillstencil doctor (keep any --root argument).\n"
+    );
+    let check = |doctor_status| {
+        let before = r.snapshot();
+        let out = r.run(&["validate", "--list"], 0);
+        assert_eq!(out.stdout, expected.as_bytes());
+        assert!(out.stderr.is_empty());
+        r.run(&["doctor"], doctor_status);
+        assert_eq!(r.snapshot(), before);
+    };
+    check(1); // No generated outputs.
+    r.run(&["sync", "--apply"], 0);
+    check(0);
+    r.put(RULES, b"# Team rules\n- Record integration tests.\n");
+    check(1); // Editable source drift.
+              // A manual edit to a generated output is a doctor conflict, not
+              // grounds to hide a valid source-only catalog.
+    let output = r.0.join("AGENTS.md");
+    let old = fs::read_to_string(&output).unwrap();
+    let edited = old.replace("Record unit tests.", "Manually edited generated rule.");
+    assert_ne!(old, edited);
+    fs::write(&output, edited).unwrap();
+    check(2);
+
+    // Even the lexically last listed body's failure must suppress all
+    // output, including the earlier successfully checked skill ID.
+    fs::remove_file(r.0.join(".skillstencil/skills/z-last.md")).unwrap();
+    for missing in [true, false] {
+        if !missing {
+            r.put(".skillstencil/skills/z-last.md", b"");
+        }
+        let before = r.snapshot();
+        let plain = r.run(&["validate"], 2);
+        let listed = r.run(&["validate", "--list"], 2);
+        assert!(plain.stdout.is_empty() && listed.stdout.is_empty());
+        assert_eq!(listed.stderr, plain.stderr);
+        assert!(String::from_utf8_lossy(&listed.stderr).contains("z-last.md"));
+        assert_eq!(r.snapshot(), before);
+    }
+    r.put(CATALOG, b"invalid catalog row\n");
+    let before = r.snapshot();
+    let plain = r.run(&["validate"], 2);
+    let listed = r.run(&["validate", "--list"], 2);
+    assert!(plain.stdout.is_empty() && listed.stdout.is_empty());
+    assert_eq!(plain.stderr, listed.stderr);
+    assert_eq!(r.snapshot(), before);
+    fs::remove_file(r.0.join(RULES)).unwrap();
+    let before = r.snapshot();
+    let plain = r.run(&["validate"], 2);
+    let listed = r.run(&["validate", "--list"], 2);
+    assert!(plain.stdout.is_empty() && listed.stdout.is_empty());
+    assert_eq!(plain.stderr, listed.stderr);
+    assert_eq!(r.snapshot(), before);
+}
+
+#[test]
+fn list_is_scoped_to_validate_and_preserves_other_literal_roots() {
+    let r = Repo::new();
+    for name in ["--list", "--empty", "--diff", "--json"] {
+        fs::create_dir(r.0.join(name)).unwrap();
+        r.put(&format!("{name}/{RULES}"), VALID_RULES);
+        r.put(&format!("{name}/{CATALOG}"), b"# No skills.\n");
+    }
+    let before = r.snapshot();
+    for args in [
+        vec!["validate", "--root", "./--list", "--list"],
+        vec!["validate", "--list", "--root", "./--list"],
+        vec!["validate", "--root", "--empty", "--list"],
+        vec!["validate", "--root", "--diff", "--list"],
+        vec!["validate", "--root", "--json", "--list"],
+    ] {
+        let out = r.run(&args, 0);
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            out.stdout,
+            b"Source profile valid: 0 listed skill(s). Generated file drift was not checked; use skillstencil doctor (keep any --root argument).\n"
+        );
+        assert_eq!(r.snapshot(), before);
+    }
+    let invalid = r.run(&["validate", "--root", "--list"], 2);
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--root needs a directory"));
+    for args in [
+        vec!["validate", "--list", "--list"],
+        vec!["validate", "--list", "--apply"],
+        vec!["validate", "--list", "--print", "AGENTS.md"],
+        vec!["validate", "--list", "--diff", "AGENTS.md"],
+        vec!["validate", "--list", "--empty"],
+        vec!["init", "--list"],
+        vec!["sync", "--list"],
+        vec!["doctor", "--list"],
+        vec!["connect", "--list"],
+        vec!["wizard", "--list"],
+    ] {
+        let out = r.run(&args, 2);
+        assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{args:?}");
+        assert_eq!(r.snapshot(), before);
+    }
+    for (command, status) in [
+        ("init", 0),
+        ("sync", 0),
+        ("doctor", 1),
+        ("connect", 0),
+        ("wizard", 2),
+    ] {
+        let bare = r.run(&[command, "--root", "--list"], status);
+        let spelled = r.run(&[command, "--root", "./--list"], status);
+        assert_eq!(bare.stdout, spelled.stdout, "{command}");
+        assert_eq!(bare.stderr, spelled.stderr, "{command}");
+        assert_eq!(r.snapshot(), before);
+    }
+    let help = r.run(&["validate", "--root", "absent", "--help"], 0);
+    let help = String::from_utf8(help.stdout).unwrap();
+    assert!(help.contains("skillstencil validate [--root DIR] --list"));
+    assert!(help.contains("no descriptions or bodies"));
+    for command in ["wizard", "init", "sync", "doctor", "connect"] {
+        let help = r.run(&[command, "--help"], 0);
+        assert!(!String::from_utf8_lossy(&help.stdout).contains("--list"));
+    }
+    assert_eq!(r.snapshot(), before);
+}

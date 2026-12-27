@@ -26,6 +26,7 @@ Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
        skillstencil sync [--root DIR] --diff PATH
        skillstencil doctor [--root DIR]
        skillstencil validate [--root DIR]
+       skillstencil validate [--root DIR] --list
 
   wizard   Open the interactive rule review in the chosen project folder.
   connect  Preview project-local setup skill files.
@@ -76,6 +77,7 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
     let extra_usage = match command {
         "init" => "\n       skillstencil init [--root DIR] --empty [--apply]",
         "sync" => "\n       skillstencil sync [--root DIR] --print PATH\n       skillstencil sync [--root DIR] --diff PATH",
+        "validate" => "\n       skillstencil validate [--root DIR] --list",
         _ => "",
     };
     println!(
@@ -102,6 +104,10 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
             "                Validates the full plan; cannot combine with --print or --apply."
         );
         println!("                Run sync for the full preview before applying changes.");
+    }
+    if command == "validate" {
+        println!("  --list      Show validated skill IDs after all source checks succeed.");
+        println!("              IDs only, in sorted order; no descriptions or bodies.");
     }
     println!("  -h, --help  Show help for this command.");
 }
@@ -312,12 +318,14 @@ fn run() -> Result<u8, String> {
     let mut dir = None;
     let mut apply = false;
     let mut empty = false;
+    let mut list_sources = false;
     let mut print_path = None;
     let mut diff_path = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--apply") if !apply && can_apply => apply = true,
             Some("--empty") if command == "init" && !empty => empty = true,
+            Some("--list") if command == "validate" && !list_sources => list_sources = true,
             Some("--print") if command == "sync" && print_path.is_none() => {
                 let value = args
                     .next()
@@ -347,7 +355,9 @@ fn run() -> Result<u8, String> {
                             // Other commands retain that literal root value.
                             && !matches!(
                                 (command, arg.to_str()),
-                                ("init", Some("--empty")) | ("sync", Some("--diff"))
+                                ("init", Some("--empty"))
+                                    | ("sync", Some("--diff"))
+                                    | ("validate", Some("--list"))
                             )
                     })
                     .ok_or(
@@ -383,8 +393,14 @@ fn run() -> Result<u8, String> {
     }
     let root = project(&requested)?;
     if command == "validate" {
-        let count = profile::validate_sources(&root)?;
+        let ids = profile::validate_sources(&root)?;
+        let count = ids.len();
         let mut out = io::stdout().lock();
+        if list_sources {
+            for id in &ids {
+                writeln!(out, "skill  {id}").map_err(|e| e.to_string())?;
+            }
+        }
         writeln!(out, "Source profile valid: {count} listed skill(s). Generated file drift was not checked; use skillstencil doctor (keep any --root argument).")
             .and_then(|_| out.flush())
             .map_err(|e| e.to_string())?;
