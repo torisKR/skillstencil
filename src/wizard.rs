@@ -408,14 +408,24 @@ enum SummaryChoice {
 enum PageResult {
     Unavailable,
     ReturnToMenu,
-    Complete(SummaryChoice),
+    Finished,
+    Reveal,
+    Edit,
+    Cancel,
 }
 
-// The ordinary full preview remains available if the optional pager could
-// not buffer/index this preview. Returning to the summary discards the
-// paging position; no partial page counts as review or write consent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PageScope {
+    Plan,
+    File,
+}
+
+// Use the same bounded capture and navigation for the plan or a single
+// file. Only finishing the PLAN pager counts as full disclosure. A file
+// pager always returns to read-only file review, not the write decision.
 fn paged_preview(
     changes: &[&Target],
+    scope: PageScope,
     input: &mut impl BufRead,
     out: &mut impl Write,
 ) -> Result<PageResult, String> {
@@ -460,14 +470,22 @@ fn paged_preview(
         let last = page + 1 == ends.len();
         let next = if last { "finish" } else { "next" };
         loop {
-            show(
-                out,
-                format_args!(
-                    "\nPage review [Enter: {next}, b: back, g N: seen, a: all, r: review menu, e: edit, q: cancel]: "
-                ),
-            )?;
+            match scope {
+                PageScope::Plan => show(
+                    out,
+                    format_args!(
+                        "\nPage review [Enter: {next}, b: back, g N: seen, a: all, r: review menu, e: edit, q: cancel]: "
+                    ),
+                )?,
+                PageScope::File => show(
+                    out,
+                    format_args!(
+                        "\nFile page [Enter: {next}, b: back, g N: seen, a: whole file, r: file list, q: cancel]: "
+                    ),
+                )?,
+            }
             let Some(choice) = answer(input)? else {
-                return Ok(PageResult::Complete(SummaryChoice::Cancel));
+                return Ok(PageResult::Cancel);
             };
             let choice = choice.to_ascii_lowercase();
             let mut words = choice.split_whitespace();
@@ -493,7 +511,7 @@ fn paged_preview(
                         // The contiguous disclosed range includes every page.
                         // Enter is only a review action, not write consent.
                         debug_assert_eq!(last_seen, ends.len());
-                        return Ok(PageResult::Complete(SummaryChoice::ReviewedPages));
+                        return Ok(PageResult::Finished);
                     }
                     page += 1;
                     break;
@@ -503,17 +521,24 @@ fn paged_preview(
                     break;
                 }
                 "b" | "back" => show(out, format_args!("Already at the first page.\n"))?,
-                "a" | "all" | "show all" => return Ok(PageResult::Complete(SummaryChoice::Reveal)),
+                "a" | "all" | "show all" => return Ok(PageResult::Reveal),
                 "r" | "review" | "menu" => return Ok(PageResult::ReturnToMenu),
-                "e" | "edit" => return Ok(PageResult::Complete(SummaryChoice::Edit)),
-                "q" | "quit" | "n" | "no" | "cancel" => {
-                    return Ok(PageResult::Complete(SummaryChoice::Cancel));
-                }
-                "y" | "yes" => show(
+                "e" | "edit" if scope == PageScope::Plan => return Ok(PageResult::Edit),
+                "q" | "quit" | "n" | "no" | "cancel" => return Ok(PageResult::Cancel),
+                "y" | "yes" if scope == PageScope::Plan => show(
                     out,
                     format_args!("Finish paging with Enter, or show all diffs with a first.\n"),
                 )?,
-                _ => show(out, format_args!("Use Enter, b, g N, a, r, e or q.\n"))?,
+                "y" | "yes" => show(
+                    out,
+                    format_args!(
+                        "File review is read-only. Finish paging with Enter or return with r.\n"
+                    ),
+                )?,
+                _ if scope == PageScope::Plan => {
+                    show(out, format_args!("Use Enter, b, g N, a, r, e or q.\n"))?
+                }
+                _ => show(out, format_args!("Use Enter, b, g N, a, r or q.\n"))?,
             }
         }
     }
@@ -552,7 +577,7 @@ fn summary_choice(
         match choice.to_ascii_lowercase().as_str() {
             "a" | "all" | "show all" => return Ok(SummaryChoice::Reveal),
             "p" | "page" | "pages" if paging_available => {
-                match paged_preview(changes, input, out)? {
+                match paged_preview(changes, PageScope::Plan, input, out)? {
                     PageResult::ReturnToMenu => {
                         show(
                             out,
@@ -560,7 +585,10 @@ fn summary_choice(
                         )?;
                         continue;
                     }
-                    PageResult::Complete(choice) => return Ok(choice),
+                    PageResult::Finished => return Ok(SummaryChoice::ReviewedPages),
+                    PageResult::Reveal => return Ok(SummaryChoice::Reveal),
+                    PageResult::Edit => return Ok(SummaryChoice::Edit),
+                    PageResult::Cancel => return Ok(SummaryChoice::Cancel),
                     PageResult::Unavailable => {}
                 }
                 paging_available = false;
@@ -605,7 +633,9 @@ fn view_files(
     loop {
         show(
             out,
-            format_args!("f TEXT: find; l: list; n: cancel\nFile number (Enter: back): "),
+            format_args!(
+                "p N: pages; f TEXT: find; l: list; n: cancel\nFile number (Enter: back): "
+            ),
         )?;
         let Some(entry) = answer(input)? else {
             return Ok(false);
@@ -630,6 +660,35 @@ fn view_files(
                 show(out, format_args!("Enter f TEXT to find a path.\n"))?;
             } else {
                 list_files(out, changes, Some(filter))?;
+            }
+            continue;
+        }
+        let mut words = entry.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|word| word.eq_ignore_ascii_case("p") || word.eq_ignore_ascii_case("page"))
+        {
+            let selected = words
+                .next()
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| changes.get(i))
+                .filter(|_| words.next().is_none());
+            let Some(t) = selected else {
+                show(out, format_args!("Choose a listed file number with p N.\n"))?;
+                continue;
+            };
+            match paged_preview(&[*t], PageScope::File, input, out)? {
+                PageResult::ReturnToMenu | PageResult::Finished | PageResult::Edit => {
+                    show(out, format_args!("Back to file review. Nothing written.\n"))?;
+                }
+                PageResult::Reveal => show_change(out, t)?,
+                PageResult::Cancel => return Ok(false),
+                PageResult::Unavailable => show(
+                    out,
+                    format_args!("File paging unavailable within its memory and page limits. Enter the file number for the full diff.\n"),
+                )?,
             }
             continue;
         }
