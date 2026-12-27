@@ -67,16 +67,29 @@ impl Repo {
 
     fn snapshot(&self) -> Snapshot {
         fn walk(path: &Path, map: &mut Snapshot) {
-            for entry in fs::read_dir(path).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                let metadata = entry.metadata().unwrap();
-                let bytes = if metadata.is_dir() {
+            // On Windows DirEntry::metadata uses enumeration data, which
+            // may contain a stale directory timestamp. Drop the enumeration
+            // handle, then read each path directly; collect directory times
+            // after visiting descendants. Compare all times exactly.
+            let mut paths: Vec<_> = fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            paths.sort();
+            for path in paths {
+                let kind = fs::symlink_metadata(&path).unwrap().file_type();
+                let bytes = if kind.is_dir() {
                     walk(&path, map);
                     None
                 } else {
+                    assert!(kind.is_file(), "unexpected fixture entry: {path:?}");
                     Some(fs::read(&path).unwrap())
                 };
+                let metadata = fs::symlink_metadata(&path).unwrap();
+                assert_eq!(metadata.is_dir(), bytes.is_none(), "{path:?}");
+                if bytes.is_some() {
+                    assert!(metadata.is_file(), "{path:?}");
+                }
                 map.insert(path, (bytes, metadata.modified().unwrap()));
             }
         }
@@ -360,4 +373,79 @@ fn fixture_allocator_preserves_occupied_directories_and_bounds_retry() {
         .unwrap();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert_eq!(retry.load(Ordering::Relaxed), 1);
+}
+
+// A deterministic directory timestamp change for the test's observation
+// control only. Windows needs backup semantics to open a directory and
+// FILE_WRITE_ATTRIBUTES to set its last-write time.
+fn set_directory_modified(path: &Path, modified: SystemTime) {
+    #[cfg(windows)]
+    let directory = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+        fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    };
+    #[cfg(not(windows))]
+    let directory = fs::File::open(path).unwrap();
+    directory.set_modified(modified).unwrap();
+}
+
+#[test]
+fn fresh_snapshot_preserves_no_op_and_detects_file_and_directory_changes() {
+    let r = Repo::new();
+    let dir = r.0.join("ordinary");
+    let file = dir.join("note.txt");
+    r.put("ordinary/note.txt", b"Original bytes.");
+    let before = r.snapshot();
+    assert_eq!(fs::read(&file).unwrap(), b"Original bytes.");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(r.snapshot(), before);
+
+    // A known content write must still be detected.
+    fs::write(&file, b"Different bytes.").unwrap();
+    let written = r.snapshot();
+    assert_eq!(
+        written.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+    assert_ne!(written[&file].0, before[&file].0);
+
+    // Equal bytes with an intentionally different file timestamp are
+    // unequal snapshots. No sleeps, timestamp rounding or tolerance.
+    let file_time = UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_002);
+    {
+        let handle = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        handle.set_modified(file_time).unwrap();
+    }
+    let stamped = r.snapshot();
+    assert_eq!(stamped[&file].0, written[&file].0);
+    assert_ne!(stamped[&file].1, written[&file].1);
+    assert_eq!(
+        stamped[&file].1,
+        fs::symlink_metadata(&file).unwrap().modified().unwrap()
+    );
+
+    // The same check applies to directory metadata even when the complete
+    // file tree, file bytes and file modification times are unchanged.
+    let dir_time = UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_004);
+    set_directory_modified(&dir, dir_time);
+    let after = r.snapshot();
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        stamped.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(after[&file], stamped[&file]);
+    assert_eq!(after[&dir].0, stamped[&dir].0);
+    assert_ne!(after[&dir].1, stamped[&dir].1);
+    assert_eq!(
+        after[&dir].1,
+        fs::symlink_metadata(&dir).unwrap().modified().unwrap()
+    );
+    assert_ne!(after, stamped);
+    assert_eq!(r.snapshot(), after);
 }
