@@ -1,6 +1,9 @@
 """Unix terminal acceptance tests: python3 tests/wizard_pty.py path/to/skillstencil."""
+import base64
 import errno
 import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -19,10 +22,189 @@ import unittest
 BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstencil"
 
 
+# DIAGNOSTIC ONLY — DO NOT MERGE. The strict direct-filter comparison
+# remains the gate. Capture BOTH PTY streams before interpreting the
+# intermittent macOS residual CR; a successful run is not causal evidence.
+class DirectFilterCapture:
+    CAP = 256 * 1024
+
+    def __init__(self, fd, start_offset):
+        self.initial = self.flags(fd)
+        self.start_offset = start_offset
+        self.length = 0
+        self.count = 0
+        self.ends = bytearray(self.CAP // 8 + 1)
+        self.ends[0] = 1  # Offset zero; every later set bit is an os.read end.
+
+    @staticmethod
+    def flags(fd):
+        try:
+            a = termios.tcgetattr(fd)
+            return {"iflag": a[0], "oflag": a[1], "cflag": a[2], "lflag": a[3],
+                    "ispeed": a[4], "ospeed": a[5],
+                    "cc": [v.hex() if isinstance(v, bytes) else v for v in a[6]]}
+        except Exception as error:
+            return {"error": type(error).__name__}
+
+    def record(self, length):
+        self.count += 1
+        self.length += length
+        if self.length <= self.CAP:
+            self.ends[self.length // 8] |= 1 << (self.length % 8)
+
+    def freeze(self, fd, raw):
+        self.final = self.flags(fd)
+        self.raw_length = len(raw)
+        self.coverage = self.start_offset + self.length == self.raw_length
+        self.raw = raw if len(raw) <= self.CAP else None
+        # Normally retain an immutable reference; for overflow retain only
+        # bounded windows and digest, never a second unbounded capture.
+        self.overflow = (None if self.raw is not None else
+                         {"sha256": hashlib.sha256(raw).hexdigest(),
+                          "head_hex": raw[:96].hex(), "tail_hex": raw[-96:].hex()})
+        return self
+
+    def read_bitmap(self):
+        return bytes(self.ends[:min(self.length, self.CAP) // 8 + 1])
+
+    def neighbors(self, raw_offset):
+        offset = raw_offset - self.start_offset
+        cap = min(self.length, self.CAP)
+        if not self.coverage or not 0 <= offset <= cap:
+            return None
+        present = lambda i: bool(self.ends[i // 8] & (1 << (i % 8)))
+        left = next((i for i in range(offset, max(-1, offset - 65537), -1)
+                     if present(i)), None)
+        right = next((i for i in range(offset + 1, min(cap, offset + 65536) + 1)
+                      if present(i)), None)
+        return {"previous": None if left is None else left + self.start_offset,
+                "next": None if right is None else right + self.start_offset,
+                "on_boundary": present(offset)}
+
+    @staticmethod
+    def digest(data):
+        return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    @staticmethod
+    def chunks(label, data):
+        # Short, indexed log records preserve exact binary bytes and avoid
+        # dependence on the workflow's decoded newline rendering.
+        size = 3072
+        count = (len(data) + size - 1) // size
+        for index in range(count):
+            chunk = data[index * size:(index + 1) * size]
+            print(f"PTY_DIRECT_BYTES {label} {index + 1}/{count} "
+                  + base64.b64encode(chunk).decode("ascii"), flush=True)
+
+    def emit(self, label):
+        bits = self.read_bitmap()
+        metadata = {"capture": label, "initial_termios": self.initial,
+                    "final_termios": self.final, "start_offset": self.start_offset,
+                    "read_count": self.count, "read_bytes": self.length,
+                    "raw_bytes": self.raw_length, "cap": self.CAP,
+                    "all_read_ends_captured": self.coverage and self.length <= self.CAP,
+                    "read_coverage_consistent": self.coverage,
+                    "raw_complete": self.raw is not None,
+                    "read_map": self.digest(bits),
+                    "read_map_encoding": "bit N marks cumulative os.read end; little-endian bits; bit0 initial"}
+        if self.raw is None:
+            metadata["overflow"] = self.overflow
+        else:
+            metadata["raw"] = self.digest(self.raw)
+        print("PTY_DIRECT_CAPTURE " + json.dumps(metadata, sort_keys=True), flush=True)
+        self.chunks(label + ".read-map", bits)
+        if self.raw is not None:
+            self.chunks(label + ".raw", self.raw)
+
+    @staticmethod
+    def raw_index(raw, logical_offset):
+        """Map an offset after the original single CRLF replacement to raw."""
+        i = 0
+        for _ in range(logical_offset):
+            i += 2 if raw[i:i + 2] == b"\r\n" else 1
+        return i
+
+    def body(self):
+        if self.raw is None:
+            return None
+        logical = self.raw.replace(b"\r\n", b"\n")
+        start_marker = b"Full preview: 132 file change(s). Nothing written.\n"
+        start = logical.find(start_marker)
+        if start < 0:
+            return None
+        start += len(start_marker)
+        end = logical.find(b"\nView files: v; find: v TEXT.", start)
+        if end < 0:
+            return None
+        raw_start = self.raw_index(self.raw, start)
+        raw_end = self.raw_index(self.raw, end)
+        return logical[start:end], self.raw[raw_start:raw_end], start, raw_start
+
+    @staticmethod
+    def difference(actual, expected):
+        if actual == expected:
+            return {"exact": True}
+        first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                     min(len(actual), len(expected)))
+        suffix = next((i for i, (a, b) in enumerate(zip(reversed(actual), reversed(expected))) if a != b),
+                      min(len(actual), len(expected)))
+        return {"exact": False, "first": first, "matching_suffix": suffix,
+                "window_start": max(0, first - 64),
+                "actual_hex": actual[max(0, first - 64):first + 64].hex(),
+                "expected_hex": expected[max(0, first - 64):first + 64].hex()}
+
+    def offset_context(self, logical_start, logical_offset):
+        offset = self.raw_index(self.raw, logical_start + logical_offset)
+        return {"raw_offset": offset, "read_ends": self.neighbors(offset)}
+
+    def transport_oracle(self, logical):
+        # Compare only a known flag configuration, not a guessed transform.
+        start = self.initial.get("oflag")
+        end = self.final.get("oflag")
+        if start is None or start != end:
+            return None
+        if not start & termios.OPOST:
+            return logical
+        if start == (termios.OPOST | termios.ONLCR):
+            return logical.replace(b"\n", b"\r\n")
+        return None
+
+    def summarize(self, oracle):
+        body = self.body()
+        if body is None:
+            return {"body_available": False}
+        logical, raw, start, raw_start = body
+        leftover = [m.start() for m in re.finditer(b"\r", logical)]
+        result = {"body_available": True, "logical": self.digest(logical),
+                  "raw_body": self.digest(raw), "raw_body_start": raw_start,
+                  "raw_crlf_pairs": raw.count(b"\r\n"),
+                  "raw_double_crlf": raw.count(b"\r\r\n"),
+                  "raw_normal_crlf": raw.count(b"\r\n") - raw.count(b"\r\r\n"),
+                  "raw_lf_only": raw.count(b"\n") - raw.count(b"\r\n"),
+                  "raw_cr": raw.count(b"\r"), "raw_lf": raw.count(b"\n"),
+                  "residual_cr_total": len(leftover),
+                  "residual_cr_first_16": [{"logical_offset": i,
+                       **self.offset_context(start, i)} for i in leftover[:16]]}
+        if oracle is not None:
+            diff = self.difference(logical, oracle)
+            if not diff["exact"]:
+                diff.update(self.offset_context(start, diff["first"]))
+            result["logical_vs_cli"] = diff
+            wanted_raw = self.transport_oracle(oracle)
+            if wanted_raw is not None:
+                diff = self.difference(raw, wanted_raw)
+                if not diff["exact"]:
+                    offset = raw_start + diff["first"]
+                    diff.update(raw_offset=offset, read_ends=self.neighbors(offset))
+                result["raw_vs_transport_oracle"] = diff
+        return result
+
+
 class Terminal:
     def __init__(self, root, command=None, env=None, size=None):
         self.master, slave = pty.openpty()
         self.output = b""
+        self.direct_trace = None
         try:
             if size is not None:
                 rows, columns = size
@@ -56,6 +238,25 @@ class Terminal:
             if not chunk:
                 raise AssertionError(f"no {marker!r}: {self.output!r}")
             self.output += chunk
+            if self.direct_trace is not None:
+                try:
+                    self.direct_trace.record(len(chunk))
+                except Exception:
+                    self.direct_trace = None  # Continue the original capture.
+
+    def start_direct_trace(self):
+        try:
+            self.direct_trace = DirectFilterCapture(self.master, len(self.output))
+        except Exception:
+            self.direct_trace = None  # Diagnostics must not change the gate.
+
+    def finish_direct_trace(self):
+        try:
+            return None if self.direct_trace is None else self.direct_trace.freeze(self.master, self.output)
+        except Exception:
+            return None
+        finally:
+            self.direct_trace = None
 
     def send(self, line):
         os.write(self.master, line.encode())
@@ -492,7 +693,8 @@ class Wizard(unittest.TestCase):
         original = self.large_plan_fixture(64)
         before = snapshot(self.root)
         rule = "Review the exact generated patch."
-        expected = self.capture_full_patch(rule, 132)
+        direct_baseline = {}
+        expected = self.capture_full_patch(rule, 132, direct_trace=direct_baseline)
         blocks = self.diff_blocks(expected)
         numbered = [f"{i}. ".encode() + block[0].split(b"  ", 1)[1]
                     for i, block in enumerate(blocks, 1)]
@@ -548,8 +750,21 @@ class Wizard(unittest.TestCase):
             self.assertEqual(snapshot(self.root), before)
 
             t.output = b""
+            t.start_direct_trace()
             t.send("a\n")
-            self.assertEqual(self.full_patch_payload(t, 132), expected)
+            try:
+                self.assertEqual(self.full_patch_payload(t, 132), expected)
+            except (AssertionError, ValueError):
+                try:
+                    self.direct_filter_failure(direct_baseline.get("capture"),
+                                               t.finish_direct_trace(), expected, rule)
+                except Exception:
+                    # The diagnostic or its log sink may fail. Do not print
+                    # another message here or replace the original assertion.
+                    pass
+                raise
+            finally:
+                t.direct_trace = None
             t.output = b""
             t.send("view review-31\n")
             t.until("File number (Enter: back):")
@@ -998,20 +1213,85 @@ class Wizard(unittest.TestCase):
         end = output.index(b"\nView files: v; find: v TEXT.", start)
         return output[start:end]
 
-    def capture_full_patch(self, rule, count):
+    def capture_full_patch(self, rule, count, *, direct_trace=None):
         before = snapshot(self.root)
         with Terminal(self.root, size=(24, 80)) as t:
             self.start(t, rule)
             t.until(self.PAGING_SUMMARY)
             t.output = b""
+            if direct_trace is not None:
+                t.start_direct_trace()
             t.send("a\n")
             payload = self.full_patch_payload(t, count)
+            if direct_trace is not None:
+                direct_trace["capture"] = t.finish_direct_trace()
             self.assertEqual(snapshot(self.root), before)
             t.send("\n")
             t.until("Cancelled. Nothing written.")
             t.exit()
         self.assertEqual(snapshot(self.root), before)
         return payload
+
+    def direct_filter_cli_oracle(self, rule):
+        # Failure-only independent ordinary CLI, never alter the actual
+        # fixture or use this alternative result as the strict assertion.
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp) / "shadow"
+            shutil.copytree(self.root, shadow)
+            source = shadow / ".skillstencil/rules.md"
+            old = source.read_bytes()
+            self.assertTrue(old.endswith(b"\n"))
+            addition = ("- " + rule + "\n").encode()
+            source.write_bytes(old + addition)
+            before = snapshot(shadow)
+            result = subprocess.run([BIN, "sync"], cwd=shadow, capture_output=True,
+                                    timeout=15, check=True)
+            self.assertEqual(snapshot(shadow), before)
+        suffix = b"Preview: 131 change(s); nothing written. Repeat with --apply to write.\n"
+        self.assertTrue(result.stdout.endswith(suffix))
+        self.assertFalse(result.stderr)
+        body = re.sub(rb"(?m)^create   ", b"create  ", result.stdout[:-len(suffix)])
+        source_diff = (f"update  .skillstencil/rules.md\n  @@ from line {old.count(bytes([10])) + 1} @@\n"
+                       .encode() + b"+" + addition)
+        expected = source_diff + body
+        self.assertEqual(len(self.diff_blocks(expected)), 132)
+        self.assertNotIn(b"\r", expected)
+        return expected
+
+    def direct_filter_failure(self, baseline, filtered, expected, rule):
+        # Emit both original raw captures before attempting the independent
+        # oracle. No additional PTY reads or retries are performed.
+        captures = {"baseline-24x80": baseline, "filtered-12x32": filtered}
+        for label, capture in captures.items():
+            if capture is None:
+                print(f"PTY_DIRECT_CAPTURE_MISSING {label}", flush=True)
+            else:
+                try:
+                    capture.emit(label)
+                except Exception as capture_error:
+                    print(f"PTY_DIRECT_CAPTURE_ERROR {label} {type(capture_error).__name__}", flush=True)
+        oracle = None
+        try:
+            oracle = self.direct_filter_cli_oracle(rule)
+            print("PTY_DIRECT_CLI_ORACLE " + json.dumps(DirectFilterCapture.digest(oracle), sort_keys=True), flush=True)
+            if len(oracle) <= DirectFilterCapture.CAP:
+                DirectFilterCapture.chunks("cli-oracle.logical", oracle)
+        except Exception as oracle_error:
+            print(f"PTY_DIRECT_ORACLE_ERROR {type(oracle_error).__name__}", flush=True)
+        summary = {"original_expected": DirectFilterCapture.digest(expected)}
+        for label, capture in captures.items():
+            if capture is not None:
+                summary[label] = capture.summarize(oracle)
+                body = capture.body()
+                if body is not None:
+                    diff = capture.difference(body[0], expected)
+                    if not diff["exact"]:
+                        diff["capture_context"] = capture.offset_context(body[2], diff["first"])
+                        base_body = None if baseline is None else baseline.body()
+                        if base_body is not None and base_body[0] == expected:
+                            diff["baseline_context"] = baseline.offset_context(base_body[2], diff["first"])
+                    summary[label]["vs_original_expected"] = diff
+        print("PTY_DIRECT_COMPARISON " + json.dumps(summary, sort_keys=True), flush=True)
 
     def read_page(self, t, *, file=False):
         t.until(self.PAGE_MENU)
