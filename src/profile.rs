@@ -413,6 +413,25 @@ pub(crate) fn read_sources(root: &Path) -> Result<Option<(String, String)>, Stri
     }
 }
 
+/// Check exactly the editable source pair and each catalog-listed body.
+/// Do not build a target plan or validate generated files for drift.
+/// Missing sources still use the existing profile recovery checks.
+pub fn validate_sources(root: &Path) -> Result<usize, String> {
+    let Some((body, manifest)) = read_sources(root)? else {
+        return Err(format!(
+            "No shared profile found ({RULES} and {MANIFEST} are missing). \
+             In a new project folder, run skillstencil init to preview starter files. \
+             For an existing setup, restore its sources."
+        ));
+    };
+    validate_source(RULES, &body.replace("\r\n", "\n"))?;
+    let entries = load(&manifest.replace("\r\n", "\n"))?;
+    for id in entries.keys() {
+        source(root, &format!(".skillstencil/skills/{id}.md"))?;
+    }
+    Ok(entries.len())
+}
+
 pub fn sync(root: &Path) -> Result<Vec<Target>, String> {
     let Some((body, manifest)) = read_sources(root)? else {
         return Err(format!(
