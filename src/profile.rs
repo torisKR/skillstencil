@@ -415,8 +415,9 @@ pub(crate) fn read_sources(root: &Path) -> Result<Option<(String, String)>, Stri
 
 /// Check exactly the editable source pair and each catalog-listed body.
 /// Do not build a target plan or validate generated files for drift.
-/// Missing sources still use the existing profile recovery checks.
-pub fn validate_sources(root: &Path) -> Result<usize, String> {
+/// Missing sources still use the existing profile recovery checks. Return only
+/// the sorted IDs once every source has passed validation.
+pub fn validate_sources(root: &Path) -> Result<Vec<String>, String> {
     let Some((body, manifest)) = read_sources(root)? else {
         return Err(format!(
             "No shared profile found ({RULES} and {MANIFEST} are missing). \
@@ -429,7 +430,7 @@ pub fn validate_sources(root: &Path) -> Result<usize, String> {
     for id in entries.keys() {
         source(root, &format!(".skillstencil/skills/{id}.md"))?;
     }
-    Ok(entries.len())
+    Ok(entries.into_keys().collect())
 }
 
 pub fn sync(root: &Path) -> Result<Vec<Target>, String> {

@@ -11,7 +11,17 @@ Use `validate` after editing `.skillstencil/rules.md` or adding a catalog
 entry to `.skillstencil/skills.tsv`. It checks the rules, catalog and
 Markdown bodies of only the listed skills using the same source checks
 as sync. It reports the number of listed skills after all checks succeed;
-it does not print the contents of your instructions.
+it does not print the contents of your instructions. To see which catalog
+IDs passed validation, add `--list`:
+
+```sh
+skillstencil validate --root ./project --list
+```
+
+This prints one `skill  <id>` row per validated skill, in sorted ID order,
+followed by the usual count and reminder. An empty catalog prints just
+the usual summary. No IDs or successful summary are printed if any listed
+source fails validation. Skill descriptions and bodies are never printed.
 
 - Exit `0`: the editable sources pass the source checks.
 - Exit `2`: a source is missing, invalid or unreadable, or the root or
@@ -31,4 +41,4 @@ exit `0` means current, `1` means drift, and `2` means error or conflict.
 Use `skillstencil sync` to preview the generated changes.
 
 For a directory named like an option, use an explicit path such as
-`--root ./--apply`.
+`--root ./--apply` or `--root ./--list`.
