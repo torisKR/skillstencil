@@ -61,6 +61,28 @@ pub fn init(root: &Path) -> Result<Vec<Target>, String> {
     Ok(plan)
 }
 
+/// Preview a new profile without example instructions or skills.
+/// Use the same recovery check as sync and the wizard: a missing half of
+/// the primary source pair is not a fresh project, even without outputs.
+pub fn init_empty(root: &Path) -> Result<Vec<Target>, String> {
+    let (rules, catalog) = read_sources(root)?.unzip();
+    Ok(vec![
+        Target {
+            path: RULES.into(),
+            new: rules.as_deref().unwrap_or("# Project rules\n").to_owned(),
+            old: rules,
+        },
+        Target {
+            path: MANIFEST.into(),
+            new: catalog
+                .as_deref()
+                .unwrap_or("# id<TAB>description; only explicitly listed skills are rendered.\n")
+                .to_owned(),
+            old: catalog,
+        },
+    ])
+}
+
 fn restore(path: &str) -> String {
     format!("{path}: missing from an existing profile. Restore the original from version control or a backup, then preview skillstencil sync in the project folder.")
 }

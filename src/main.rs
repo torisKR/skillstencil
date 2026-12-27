@@ -20,6 +20,7 @@ Getting started: open your project folder in a terminal and run
 
 Optional commands for automation and agent-assisted setup:
 Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
+       skillstencil init [--root DIR] --empty [--apply]
        skillstencil sync [--root DIR] --print PATH
        skillstencil doctor [--root DIR]
 
@@ -55,17 +56,21 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
         _ => unreachable!("subcommand was validated before parsing its options"),
     };
     let apply_usage = if can_apply { " [--apply]" } else { "" };
-    let print_usage = if command == "sync" {
-        "\n       skillstencil sync [--root DIR] --print PATH"
-    } else {
-        ""
+    let extra_usage = match command {
+        "init" => "\n       skillstencil init [--root DIR] --empty [--apply]",
+        "sync" => "\n       skillstencil sync [--root DIR] --print PATH",
+        _ => "",
     };
     println!(
-        "Usage: skillstencil {command} [--root DIR]{apply_usage}{print_usage}\n\n{detail}\n\n\
+        "Usage: skillstencil {command} [--root DIR]{apply_usage}{extra_usage}\n\n{detail}\n\n\
          Options:\n  --root DIR  Use this project folder instead of the current directory."
     );
     if can_apply {
         println!("  --apply     Write planned changes. Omit to preview without writing.");
+    }
+    if command == "init" {
+        println!("  --empty     Start with a rules heading and an empty skill catalog, no demo.");
+        println!("              Existing sources stay intact; restore missing profile sources.");
     }
     if command == "sync" {
         println!("  --print PATH  Print one complete planned file to stdout, without writing.");
@@ -264,10 +269,12 @@ fn run() -> Result<u8, String> {
     let can_apply = command != "doctor";
     let mut dir = None;
     let mut apply = false;
+    let mut empty = false;
     let mut print_path = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--apply") if !apply && can_apply => apply = true,
+            Some("--empty") if command == "init" && !empty => empty = true,
             Some("--print") if command == "sync" && print_path.is_none() => {
                 let value = args
                     .next()
@@ -285,6 +292,9 @@ fn run() -> Result<u8, String> {
                                 arg.to_str(),
                                 Some("--root" | "--apply" | "--print" | "--help" | "-h")
                             )
+                            // --empty is only an option for init; preserve an
+                            // existing literal folder name for other commands.
+                            && !(command == "init" && arg.to_str() == Some("--empty"))
                     })
                     .ok_or(
                         "--root needs a directory (e.g. --root ./project). \
@@ -312,6 +322,7 @@ fn run() -> Result<u8, String> {
     }
     let plan = match command {
         "connect" => onboarding::connect(&root)?,
+        "init" if empty => profile::init_empty(&root)?,
         "init" => profile::init(&root)?,
         _ => profile::sync(&root)?,
     };
@@ -373,6 +384,9 @@ fn run() -> Result<u8, String> {
     }
     if command == "init" && (apply || changes == 0) {
         println!("Init prepares editable .skillstencil/ sources only.");
+        if empty {
+            println!("Edit .skillstencil/rules.md and optionally list your own skills in .skillstencil/skills.tsv before syncing.");
+        }
         println!("Next: run skillstencil sync to preview AGENTS.md and CLAUDE.md. Keep any --root argument and omit --apply.");
     }
     if command == "connect" && (apply || changes == 0) {
