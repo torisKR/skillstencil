@@ -25,12 +25,14 @@ Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
        skillstencil sync [--root DIR] --print PATH
        skillstencil sync [--root DIR] --diff PATH
        skillstencil doctor [--root DIR]
+       skillstencil validate [--root DIR]
 
   wizard   Open the interactive rule review in the chosen project folder.
   connect  Preview project-local setup skill files.
   init     Preview editable starter files in .skillstencil/.
   sync     Preview generated rules and skills.
   doctor   Check for drift without writing. Exit 1 means drift.
+  validate Check shared sources without planning generated files.
 
 Run skillstencil <command> --help for details. Commands use the current
 directory unless --root is specified. Preview commands write only with --apply;
@@ -62,6 +64,11 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
         "doctor" => {
             "Check whether generated rules and skills are up to date, without writing.\n\
                      Exit codes: 0 = current, 1 = drift, 2 = error or conflict."
+        }
+        "validate" => {
+            "Check shared rules and catalog-listed skill sources without writing.\n\
+                     Generated output drift is not checked; use doctor for that.\n\
+                     Exit codes: 0 = valid sources, 2 = error."
         }
         _ => unreachable!("subcommand was validated before parsing its options"),
     };
@@ -295,8 +302,11 @@ fn run() -> Result<u8, String> {
         println!("skillstencil {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
-    if !matches!(command, "wizard" | "connect" | "init" | "sync" | "doctor") {
-        return Err("expected wizard, connect, init, sync or doctor (see --help)".into());
+    if !matches!(
+        command,
+        "wizard" | "connect" | "init" | "sync" | "doctor" | "validate"
+    ) {
+        return Err("expected wizard, connect, init, sync, doctor or validate (see --help)".into());
     }
     let can_apply = matches!(command, "connect" | "init" | "sync");
     let mut dir = None;
@@ -372,6 +382,14 @@ fn run() -> Result<u8, String> {
         onboarding::check_root(&requested)?;
     }
     let root = project(&requested)?;
+    if command == "validate" {
+        let count = profile::validate_sources(&root)?;
+        let mut out = io::stdout().lock();
+        writeln!(out, "Source profile valid: {count} listed skill(s). Generated file drift was not checked; use skillstencil doctor (keep any --root argument).")
+            .and_then(|_| out.flush())
+            .map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
     if command == "connect" {
         println!("Project folder: {root:?}");
     }
