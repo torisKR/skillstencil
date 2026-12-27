@@ -3399,6 +3399,185 @@ class Wizard(unittest.TestCase):
             self.assertIn(expected.replace("\r\n", "\n").encode(), (self.root / name).read_bytes())
         self.command("doctor")
 
+    def test_explicit_wizard_root_matches_bare_review_and_applies_only_there(self):
+        target = self.root / "workspace 팀"
+        target.mkdir()
+        self.put("workspace 팀/AGENTS.md", "\ufeff# Local notes 팀\r\n")
+        self.put("neighbor/CLAUDE.md", "Unrelated project.\n")
+        self.put("README.md", "Parent repository.\n")
+        before = snapshot(self.root)
+        rule = "Record tested platforms."
+        with Terminal(target, size=(12, 32)) as t:
+            self.preview(t, rule)
+            expected = t.output.replace(b"\r\n", b"\n").rstrip()
+            self.assertEqual(snapshot(self.root), before)
+            t.send("n\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        # Reopening from a parent shell or the project itself is the same
+        # wizard, including the canonical Project line and all diff bytes.
+        for cwd, args in [
+            (self.root, ["wizard", "--root", target.name]),
+            (self.root, ["wizard", "--root", str(target)]),
+            (self.root, ["wizard", "--root", f"./{target.name}/."]),
+            (target, ["wizard"]),
+        ]:
+            with self.subTest(args=args), Terminal(cwd, command=[BIN, *args], size=(12, 32)) as t:
+                self.preview(t, rule)
+                self.assertEqual(t.output.replace(b"\r\n", b"\n").rstrip(), expected)
+                self.assertEqual(snapshot(self.root), before)
+                t.send("\n")
+                t.until("Cancelled. Nothing written.")
+                t.exit()
+            self.assertEqual(snapshot(self.root), before)
+        # A separately applied bare wizard supplies the byte-for-byte result
+        # oracle. The explicit root must still require its own consent.
+        with tempfile.TemporaryDirectory() as temp:
+            shadow = Path(temp).resolve() / "same inputs"
+            shutil.copytree(target, shadow)
+            with Terminal(shadow, size=(12, 32)) as t:
+                self.preview(t, rule)
+                t.send("y\n")
+                t.until("Applied 5 file change(s).")
+                t.exit()
+            expected_project = snapshot(shadow)
+        with Terminal(self.root, command=[BIN, "wizard", "--root", target.name],
+                      size=(12, 32)) as t:
+            self.preview(t, rule)
+            self.assertEqual(t.output.replace(b"\r\n", b"\n").rstrip(), expected)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("yes\n")
+            t.until("Applied 5 file change(s).")
+            t.exit()
+        self.assertEqual(snapshot(target), expected_project)
+        def outside(tree):
+            return {p: v for p, v in tree.items() if p.parts[0] != target.name}
+        self.assertEqual(outside(snapshot(self.root)), outside(before))
+        self.assertFalse((self.root / ".skillstencil").exists())
+
+    def test_explicit_wizard_one_terminal_and_piped_input_cannot_consent(self):
+        self.put("project/AGENTS.md", "Keep local notes.\n")
+        before = snapshot(self.root)
+        command = [BIN, "wizard", "--root", "project"]
+        ordinary = subprocess.run(command, input=b"Rule.\nyes\n", cwd=self.root,
+                                  capture_output=True, timeout=5)
+        self.assertEqual(ordinary.returncode, 2)
+        self.assertEqual(ordinary.stdout, b"")
+        self.assertIn(b"requires interactive terminals", ordinary.stderr)
+        for stdin_tty in (True, False):
+            with self.subTest(stdin_tty=stdin_tty):
+                master, slave = pty.openpty()
+                child = None
+                try:
+                    try:
+                        child = subprocess.Popen(
+                            command, cwd=self.root,
+                            stdin=slave if stdin_tty else subprocess.PIPE,
+                            stdout=subprocess.PIPE if stdin_tty else slave,
+                            stderr=subprocess.PIPE,
+                        )
+                    finally:
+                        os.close(slave)
+                    out, err = child.communicate(None if stdin_tty else b"Rule.\nyes\n",
+                                                 timeout=5)
+                    self.assertEqual(child.returncode, 2)
+                    self.assertIn(b"requires interactive terminals", err)
+                    if stdin_tty:
+                        self.assertEqual(out, b"")
+                    # No rule prompt or confirmation was printed to the TTY.
+                    ready = select.select([master], [], [], 1)[0]
+                    if ready:
+                        try:
+                            data = os.read(master, 65536)
+                        except OSError as exc:
+                            if exc.errno != errno.EIO:
+                                raise
+                            data = b""
+                        self.assertEqual(data, b"")
+                    self.assertEqual(snapshot(self.root), before)
+                finally:
+                    if child is not None and child.poll() is None:
+                        child.kill()
+                        child.wait()
+                    os.close(master)
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_explicit_wizard_validates_target_before_showing_a_rule_prompt(self):
+        (self.root / "project" / "nested").mkdir(parents=True)
+        self.put("not-a-directory.txt", "Unrelated contents.\n")
+        (self.root / "--apply").mkdir()
+        before = snapshot(self.root)
+        for spelling, explanation in [
+            ("missing folder", "project path component"),
+            ("not-a-directory.txt", "not a directory"),
+            ("project/nested/..", "choose a direct project path without .."),
+            ("--apply", "--root needs a directory"),
+        ]:
+            with self.subTest(spelling=spelling), Terminal(
+                self.root, command=[BIN, "wizard", "--root", spelling]
+            ) as t:
+                t.until(explanation)
+                self.assertNotIn(b"Rule (one line", t.output)
+                self.assertNotIn(b"[y/N]", t.output)
+                t.exit(2)
+            self.assertEqual(snapshot(self.root), before)
+        # The option-named project is allowed when its spelling is explicit.
+        with Terminal(self.root, command=[BIN, "wizard", "--root", "./--apply"]) as t:
+            self.preview(t, "Review the reports.")
+            self.assertIn(b'--apply"', t.output)
+            self.assertEqual(snapshot(self.root), before)
+            t.send("\n")
+            t.until("Cancelled. Nothing written.")
+            t.exit()
+        self.assertEqual(snapshot(self.root), before)
+
+    def test_explicit_wizard_composes_with_blank_init_and_focused_diff(self):
+        # --empty and --diff are literal root names for wizard, but flags
+        # only for their respective noninteractive commands.
+        for name in ("--empty", "--diff"):
+            (self.root / name).mkdir()
+        self.put("README.md", "Unrelated parent notes.\n")
+        rule = "Review the exact test output."
+        for name in ("--empty", "--diff"):
+            with self.subTest(name=name):
+                target = self.root / name
+                init_root = "./--empty" if name == "--empty" else name
+                sync_root = "./--diff" if name == "--diff" else name
+                self.command("init", "--empty", "--root", init_root, "--apply")
+                before = snapshot(self.root)
+                with Terminal(target, size=(12, 32)) as t:
+                    self.preview(t, rule)
+                    expected = t.output.replace(b"\r\n", b"\n").split(b"[y/N]", 1)[0]
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("\n")
+                    t.until("Cancelled. Nothing written.")
+                    t.exit()
+                with Terminal(self.root, command=[BIN, "wizard", "--root", name],
+                              size=(12, 32)) as t:
+                    self.preview(t, rule)
+                    actual = t.output.replace(b"\r\n", b"\n").split(b"[y/N]", 1)[0]
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(snapshot(self.root), before)
+                    t.send("yes\n")
+                    t.until("Applied 4 file change(s).")
+                    t.exit()
+                after = snapshot(self.root)
+                def outside(tree):
+                    return {p: v for p, v in tree.items() if p.parts[0] != name}
+                self.assertEqual(outside(after), outside(before))
+                self.assertIn(("- " + rule + "\n").encode(),
+                              (target / ".skillstencil/rules.md").read_bytes())
+                self.assertEqual((target / ".skillstencil/skills.tsv").read_bytes(),
+                                 b"# id<TAB>description; only explicitly listed skills are rendered.\n")
+                self.assertFalse((target / ".skillstencil/skills").exists())
+                self.command("doctor", "--root", name)
+                actual = self.command("sync", "--root", sync_root, "--diff", "AGENTS.md")
+                self.assertEqual(actual, b"current  AGENTS.md\n"
+                                 b"Focused preview: nothing written. Run skillstencil sync "
+                                 b"(keep any --root argument) to review the full plan before using --apply.\n")
+                self.assertEqual(snapshot(self.root), after)
+        self.assertFalse((self.root / ".skillstencil").exists())
+
     def test_piped_input_does_not_launch_wizard(self):
         result = subprocess.run([BIN], input=b"Rule.\ny\n", cwd=self.root, capture_output=True)
         self.assertEqual(result.returncode, 0)

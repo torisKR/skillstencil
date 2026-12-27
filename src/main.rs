@@ -18,25 +18,34 @@ const HELP: &str = "SkillStencil | share project rules across Codex and Claude C
 Getting started: open your project folder in a terminal and run
   skillstencil    Enter a shared rule, preview the changes, then choose whether to write.
 
-Optional commands for automation and agent-assisted setup:
+Optional commands for choosing a project or automating setup:
 Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
+       skillstencil wizard [--root DIR]
        skillstencil init [--root DIR] --empty [--apply]
        skillstencil sync [--root DIR] --print PATH
        skillstencil sync [--root DIR] --diff PATH
        skillstencil doctor [--root DIR]
 
+  wizard   Open the interactive rule review in the chosen project folder.
   connect  Preview project-local setup skill files.
   init     Preview editable starter files in .skillstencil/.
   sync     Preview generated rules and skills.
   doctor   Check for drift without writing. Exit 1 means drift.
 
-Run skillstencil <command> --help for details. Subcommands use the current
-directory unless --root is specified, and never write files without --apply.
+Run skillstencil <command> --help for details. Commands use the current
+directory unless --root is specified. Preview commands write only with --apply;
+the interactive wizard requires a separate yes answer after showing the diff.
 Conflicts or invalid inputs exit 2. SkillStencil does not launch agents, sign in,
 use the network, or access user-wide settings.";
 
 fn print_subcommand_help(command: &str, can_apply: bool) {
     let detail = match command {
+        "wizard" => {
+            "Open the interactive rule review without changing your shell's directory.\n\
+             Both stdin and stdout must be terminals. Review the actual diff,\n\
+             then answer y to write. Enter alone cancels at the write prompt.\n\
+             Choose a direct project path without .. or linked aliases."
+        }
         "connect" => {
             "Preview the project-local setup skill for Codex and Claude Code.\n\
                       Applying adds missing setup files; it does not launch either agent."
@@ -260,13 +269,19 @@ fn project(dir: &Path) -> Result<PathBuf, String> {
     Ok(root)
 }
 
+fn run_wizard(requested: &Path) -> Result<u8, String> {
+    // Validate the caller's requested spelling before canonicalizing it,
+    // just as the original bare wizard did for the current folder.
+    onboarding::check_root(requested)?;
+    let root = project(requested)?;
+    wizard::run(&root, io::stdin().lock(), io::stdout().lock())
+}
+
 fn run() -> Result<u8, String> {
     let mut args = env::args_os().skip(1);
     let Some(command) = args.next() else {
         if io::stdin().is_terminal() && io::stdout().is_terminal() {
-            onboarding::check_root(Path::new("."))?;
-            let root = project(Path::new("."))?;
-            return wizard::run(&root, io::stdin().lock(), io::stdout().lock());
+            return run_wizard(Path::new("."));
         }
         println!("{HELP}");
         return Ok(0);
@@ -280,10 +295,10 @@ fn run() -> Result<u8, String> {
         println!("skillstencil {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
-    if !matches!(command, "connect" | "init" | "sync" | "doctor") {
-        return Err("expected connect, init, sync or doctor (see --help)".into());
+    if !matches!(command, "wizard" | "connect" | "init" | "sync" | "doctor") {
+        return Err("expected wizard, connect, init, sync or doctor (see --help)".into());
     }
-    let can_apply = command != "doctor";
+    let can_apply = matches!(command, "connect" | "init" | "sync");
     let mut dir = None;
     let mut apply = false;
     let mut empty = false;
@@ -345,6 +360,14 @@ fn run() -> Result<u8, String> {
         return Err("--diff cannot combine with --print or --apply; run sync for the full preview before applying".into());
     }
     let requested = dir.unwrap_or_else(|| PathBuf::from("."));
+    if command == "wizard" {
+        // An explicit wizard command must not turn redirected input
+        // into write consent, even when a valid root was supplied.
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return Err("wizard requires interactive terminals for stdin and stdout; use skillstencil sync to preview an existing profile without interaction (keep any --root argument)".into());
+        }
+        return run_wizard(&requested);
+    }
     if command == "connect" {
         onboarding::check_root(&requested)?;
     }
