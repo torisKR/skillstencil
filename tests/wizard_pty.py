@@ -1,6 +1,9 @@
 """Unix terminal acceptance tests: python3 tests/wizard_pty.py path/to/skillstencil."""
+import base64
 import errno
 import fcntl
+import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -19,10 +22,186 @@ import unittest
 BIN = str(Path(sys.argv.pop(1)).resolve()) if len(sys.argv) > 1 else "skillstencil"
 
 
+# DIAGNOSTIC ONLY — DO NOT MERGE. One existing synthetic long-page
+# test opts in; record original bytes without changing its strict gate.
+class LongPageTrace:
+    RAW_CAP = 16 * 1024
+    PIPE_CAP = 128 * 1024
+
+    def __init__(self, fd, start):
+        self.initial = self.flags(fd)
+        self.start = start
+        self.length = 0
+        self.count = 0
+        self.ends = bytearray(self.RAW_CAP // 8 + 1)
+        self.ends[0] = 1
+
+    @staticmethod
+    def flags(fd):
+        try:
+            a = termios.tcgetattr(fd)
+            return {"iflag": a[0], "oflag": a[1], "cflag": a[2], "lflag": a[3],
+                    "ispeed": a[4], "ospeed": a[5],
+                    "cc": [v.hex() if isinstance(v, bytes) else v for v in a[6]]}
+        except Exception as error:
+            return {"error": type(error).__name__}
+
+    def record(self, length):
+        self.count += 1
+        self.length += length
+        if self.length <= self.RAW_CAP:
+            self.ends[self.length // 8] |= 1 << (self.length % 8)
+
+    def bitmap(self):
+        return bytes(self.ends[:min(self.length, self.RAW_CAP) // 8 + 1])
+
+    @staticmethod
+    def digest(data):
+        return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    @staticmethod
+    def chunks(label, data):
+        size = 3072
+        count = (len(data) + size - 1) // size
+        for i in range(count):
+            print(f"PTY_LONG_BYTES {label} {i + 1}/{count} "
+                  + base64.b64encode(data[i * size:(i + 1) * size]).decode("ascii"), flush=True)
+
+    @staticmethod
+    def difference(actual, expected):
+        result = {"actual": LongPageTrace.digest(actual), "expected": LongPageTrace.digest(expected),
+                  "exact": actual == expected}
+        if actual != expected:
+            first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                         min(len(actual), len(expected)))
+            lo = max(0, first - 64)
+            result.update(first=first, window_start=lo,
+                          actual_hex=actual[lo:first + 64].hex(),
+                          expected_hex=expected[lo:first + 64].hex())
+        return result
+
+    @staticmethod
+    def raw_index(raw, logical):
+        if len(raw) > LongPageTrace.RAW_CAP or logical < 0:
+            return None
+        i = 0
+        for _ in range(logical):
+            if i >= len(raw):
+                return None
+            i += 2 if raw[i:i + 2] == b"\r\n" else 1
+        return i
+
+    def neighbors(self, raw_offset, raw_length):
+        if raw_offset is None or self.start + self.length != raw_length:
+            return None
+        offset = raw_offset - self.start
+        cap = min(self.length, self.RAW_CAP)
+        if not 0 <= offset <= cap:
+            return None
+        present = lambda i: bool(self.ends[i // 8] & (1 << (i % 8)))
+        before = next((i for i in range(offset, -1, -1) if present(i)), None)
+        after = next((i for i in range(offset + 1, cap + 1) if present(i)), None)
+        return {"previous": None if before is None else before + self.start,
+                "next": None if after is None else after + self.start,
+                "on_boundary": present(offset)}
+
+    def transport(self, logical, final):
+        mode = self.initial.get("oflag")
+        if mode is None or mode != final.get("oflag"):
+            return None
+        if not mode & termios.OPOST:
+            return logical
+        if mode == (termios.OPOST | termios.ONLCR):
+            return logical.replace(b"\n", b"\r\n")
+        return None
+
+    @staticmethod
+    def sync_pipe(root):
+        # This is an ordinary noninteractive preview, not a second wizard
+        # or PTY attempt. Bound both pipe captures before appending to buffers.
+        with subprocess.Popen([BIN, "sync"], cwd=root, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+            try:
+                out, err = bytearray(), bytearray()
+                buffers = {child.stdout.fileno(): (out, LongPageTrace.PIPE_CAP),
+                           child.stderr.fileno(): (err, 4096)}
+                deadline = time.monotonic() + 15
+                while buffers:
+                    wait = deadline - time.monotonic()
+                    if wait <= 0:
+                        raise TimeoutError("ordinary sync pipe timeout")
+                    ready, _, _ = select.select(list(buffers), [], [], wait)
+                    if not ready:
+                        raise TimeoutError("ordinary sync pipe timeout")
+                    for fd in ready:
+                        data, cap = buffers[fd]
+                        chunk = os.read(fd, min(65536, cap + 1 - len(data)))
+                        if not chunk:
+                            del buffers[fd]
+                            continue
+                        if len(data) + len(chunk) > cap:
+                            raise ValueError("ordinary sync pipe cap exceeded")
+                        data.extend(chunk)
+                if child.wait(timeout=max(0.01, deadline - time.monotonic())) != 0 or err:
+                    raise ValueError("unexpected ordinary sync pipe result")
+                return bytes(out)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+
+    @staticmethod
+    def pipe_body(stdout):
+        suffix = b"Preview: 2 change(s); nothing written. Repeat with --apply to write.\n"
+        if not stdout.endswith(suffix):
+            raise ValueError("unexpected target-only sync preview footer")
+        body = stdout[:-len(suffix)]
+        headers = list(re.finditer(rb"(?m)^(update   |current  )([^\n]+)\n", body))
+        if [(m.group(1), m.group(2)) for m in headers] != [
+            (b"update   ", b"AGENTS.md"), (b"update   ", b"CLAUDE.md"),
+            (b"current  ", b".skillstencil/generated.tsv"),
+        ] or headers[0].start() != 0 or headers[2].end() != len(body):
+            raise ValueError("unexpected target-only sync sections")
+        # Only the shared CLI's status spacing is different from wizard.
+        return b"".join(b"update  " + m.group(2) + b"\n" + body[m.end():headers[i + 1].start()]
+                        for i, m in enumerate(headers[:2]))
+
+    @staticmethod
+    def partition(body):
+        # Independent scalar loop, not a second implementation calling Rust.
+        pages, page, rows = [], bytearray(), 0
+        for char in body.decode("utf-8", errors="strict"):
+            data = char.encode("utf-8")
+            if page and (len(page) + len(data) > 2048 or rows == 12):
+                pages.append(bytes(page))
+                page.clear()
+                rows = 0
+            page.extend(data)
+            rows += char == "\n"
+        if page:
+            pages.append(bytes(page))
+        return pages
+
+    @staticmethod
+    def frame(pages, index):
+        payload = pages[index - 1]
+        before = index > 1 and not pages[index - 2].endswith(b"\n")
+        after = index < len(pages) and not payload.endswith(b"\n")
+        header = (f"Page {index}/{len(pages)} ({len(payload)} bytes"
+                  + (", continued from previous page" if before else "")
+                  + (", continues on next page" if after else "") + "):\n").encode()
+        verb = b"finish" if index == len(pages) else b"next"
+        menu = b"\nPage review [Enter: " + verb + b", b: back, g N: seen, a: all, r: review menu, e: edit, q: cancel]:"
+        framing = (b"" if payload.endswith(b"\n") else b"\n") + menu
+        return header, payload, framing, before, after
+
+
 class Terminal:
     def __init__(self, root, command=None, env=None, size=None):
         self.master, slave = pty.openpty()
         self.output = b""
+        self.long_page_expected = None
+        self.long_page_trace = None
         try:
             if size is not None:
                 rows, columns = size
@@ -56,6 +235,20 @@ class Terminal:
             if not chunk:
                 raise AssertionError(f"no {marker!r}: {self.output!r}")
             self.output += chunk
+            if self.long_page_trace is not None:
+                try:
+                    self.long_page_trace.record(len(chunk))
+                except Exception:
+                    self.long_page_trace = None
+
+    def start_long_page_trace(self, expected=None):
+        try:
+            if expected is not None:
+                self.long_page_expected = expected if len(expected) <= LongPageTrace.PIPE_CAP else None
+            self.long_page_trace = (LongPageTrace(self.master, len(self.output))
+                                    if self.long_page_expected is not None else None)
+        except Exception:
+            self.long_page_trace = None
 
     def send(self, line):
         os.write(self.master, line.encode())
@@ -1013,6 +1206,107 @@ class Wizard(unittest.TestCase):
         self.assertEqual(snapshot(self.root), before)
         return payload
 
+    def long_page_failure(self, t, h, index, count, length, previous, following,
+                          payload, framing, output):
+        # Only called after the target's unchanged strict framing assertion
+        # fails. No additional PTY reads and no replacement comparison.
+        raw = t.output
+        trace = t.long_page_trace
+        final = LongPageTrace.flags(t.master)
+        boundary = h.end() + length
+        mismatch = LongPageTrace.difference(output[boundary:boundary + len(framing)], framing)
+        mismatch_offset = boundary + mismatch["first"] if not mismatch["exact"] else None
+        raw_boundary = LongPageTrace.raw_index(raw, boundary)
+        raw_mismatch = (LongPageTrace.raw_index(raw, mismatch_offset)
+                        if mismatch_offset is not None else None)
+        meta = {"index": index, "count": count, "declared_length": length,
+                "previous": previous, "following": following,
+                "header_start": h.start(), "header_end": h.end(),
+                "header_hex": output[h.start():min(h.end(), h.start() + 192)].hex(),
+                "payload": LongPageTrace.digest(payload),
+                "payload_ends_lf": payload.endswith(b"\n"),
+                "payload_tail_hex": payload[-64:].hex(),
+                "normalized": LongPageTrace.digest(output),
+                "raw": LongPageTrace.digest(raw),
+                "normalized_payload_end": boundary, "raw_payload_end": raw_boundary,
+                "expected_framing_hex": framing.hex(),
+                "actual_post_payload_hex": output[boundary:boundary + 160].hex(),
+                "framing_comparison": mismatch,
+                "normalized_mismatch": mismatch_offset, "raw_mismatch": raw_mismatch,
+                "final_termios": final, "raw_cap": LongPageTrace.RAW_CAP,
+                "raw_complete": len(raw) <= LongPageTrace.RAW_CAP}
+        if raw_boundary is not None:
+            meta["raw_boundary_window_hex"] = raw[max(0, raw_boundary - 64):raw_boundary + 64].hex()
+        if raw_mismatch is not None:
+            meta["raw_mismatch_window_hex"] = raw[max(0, raw_mismatch - 64):raw_mismatch + 64].hex()
+        if trace is not None:
+            bits = trace.bitmap()
+            meta.update(initial_termios=trace.initial, trace_start=trace.start,
+                        read_count=trace.count, read_bytes=trace.length,
+                        exact_read_map=trace.start + trace.length == len(raw) and trace.length <= trace.RAW_CAP,
+                        read_map=LongPageTrace.digest(bits),
+                        read_map_encoding="bit N marks cumulative os.read end; little-endian bits; bit0 initial",
+                        raw_boundary_read_ends=trace.neighbors(raw_boundary, len(raw)),
+                        raw_mismatch_read_ends=trace.neighbors(raw_mismatch, len(raw)))
+        else:
+            bits = None
+            meta["trace_missing"] = True
+        if not meta["raw_complete"]:
+            meta.update(raw_head_hex=raw[:96].hex(), raw_tail_hex=raw[-96:].hex())
+        print("PTY_LONG_FAILURE " + json.dumps(meta, sort_keys=True), flush=True)
+        if bits is not None:
+            LongPageTrace.chunks("read-map", bits)
+        if meta["raw_complete"]:
+            LongPageTrace.chunks("raw-page", raw)
+        # The raw failure must be emitted before attempting a separate
+        # ordinary read-only CLI pipe oracle on an identical shadow fixture.
+        try:
+            self.long_page_pipe_oracle(t, h, index, count, length, previous, following,
+                                       payload, output, final)
+        except Exception as error:
+            print("PTY_LONG_ORACLE_ERROR " + type(error).__name__, flush=True)
+
+    def long_page_pipe_oracle(self, t, h, index, count, length, previous, following,
+                              payload, output, final):
+        with tempfile.TemporaryDirectory() as temp:
+            shadow = Path(temp) / "shadow"
+            shutil.copytree(self.root, shadow)
+            before = snapshot(shadow)
+            data = LongPageTrace.sync_pipe(shadow)
+            if snapshot(shadow) != before:
+                raise ValueError("ordinary sync altered shadow fixture")
+        body = LongPageTrace.pipe_body(data)
+        pages = LongPageTrace.partition(body)
+        report = {"full_expected_vs_pipe": LongPageTrace.difference(t.long_page_expected, body),
+                  "pipe_preview": LongPageTrace.digest(data), "declared_index": index,
+                  "declared_count": count, "pipe_page_count": len(pages)}
+        if 1 <= index <= len(pages):
+            header, wanted, separator, prior, after = LongPageTrace.frame(pages, index)
+            logical = header + wanted + separator
+            # Compare only through the original marker, not input echo or
+            # an optional trailing space read after that marker.
+            marker_end = output.index(self.PAGE_MENU.encode(), h.end()) + len(self.PAGE_MENU.encode())
+            actual = output[h.start():marker_end]
+            report.update(expected_page_length=len(wanted), expected_previous=prior,
+                          expected_following=after,
+                          declared_matches=(count == len(pages) and length == len(wanted)
+                                            and previous == prior and following == after),
+                          actual_payload_vs_pipe=LongPageTrace.difference(payload, wanted),
+                          actual_logical_frame_vs_pipe=LongPageTrace.difference(actual, logical))
+            trace = t.long_page_trace
+            if trace is not None:
+                raw_start = LongPageTrace.raw_index(t.output, h.start())
+                raw_end = LongPageTrace.raw_index(t.output, marker_end)
+                expected_raw = trace.transport(logical, final)
+                if raw_start is not None and raw_end is not None and expected_raw is not None:
+                    raw_diff = LongPageTrace.difference(t.output[raw_start:raw_end], expected_raw)
+                    if not raw_diff["exact"]:
+                        offset = raw_start + raw_diff["first"]
+                        raw_diff.update(raw_offset=offset,
+                                        read_ends=trace.neighbors(offset, len(t.output)))
+                    report["actual_raw_frame_vs_transport_oracle"] = raw_diff
+        print("PTY_LONG_PIPE_ORACLE " + json.dumps(report, sort_keys=True), flush=True)
+
     def read_page(self, t, *, file=False):
         t.until(self.PAGE_MENU)
         output = t.output.replace(b"\r\n", b"\n")
@@ -1036,12 +1330,25 @@ class Wizard(unittest.TestCase):
         else:
             menu = b"\nPage review [Enter: " + verb + b", b: back, g N: seen, a: all, r: review menu, e: edit, q: cancel]:"
         framing = (b"" if payload.endswith(b"\n") else b"\n") + menu
-        self.assertTrue(output[h.end() + length:].startswith(framing), output[-300:])
+        try:
+            self.assertTrue(output[h.end() + length:].startswith(framing), output[-300:])
+        except AssertionError:
+            if t.long_page_expected is not None:
+                try:
+                    self.long_page_failure(t, h, index, count, length, previous, following,
+                                           payload, framing, output)
+                except Exception:
+                    # A diagnostic failure (including its sink) must not
+                    # replace the original strict assertion.
+                    pass
+            raise
         self.assertNotIn(b"[y/N]", output)
         return index, count, payload, previous, following
 
     def next_page(self, t, current, *, file=False):
         t.output = b""
+        if t.long_page_expected is not None:
+            t.start_long_page_trace()
         t.send("\n")
         new = self.read_page(t, file=file)
         self.assertEqual(new[:2], (current[0] + 1, current[1]))
@@ -1553,9 +1860,12 @@ class Wizard(unittest.TestCase):
             self.start(t, "")
             t.until(self.PAGING_SUMMARY)
             t.output = b""
+            t.start_long_page_trace(expected)
             t.send("P\n")
             pages = [self.read_page(t)]
             self.assertEqual(self.collect_remaining_pages(t, pages, before), expected)
+            t.long_page_trace = None
+            t.long_page_expected = None
             self.assertTrue(any(p[3] and p[4] for p in pages[1:-1]))
             self.finish_paging(t, 2, before)
             t.send("y\n")
