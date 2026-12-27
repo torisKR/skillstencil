@@ -22,6 +22,7 @@ Optional commands for automation and agent-assisted setup:
 Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
        skillstencil init [--root DIR] --empty [--apply]
        skillstencil sync [--root DIR] --print PATH
+       skillstencil sync [--root DIR] --diff PATH
        skillstencil doctor [--root DIR]
 
   connect  Preview project-local setup skill files.
@@ -58,7 +59,7 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
     let apply_usage = if can_apply { " [--apply]" } else { "" };
     let extra_usage = match command {
         "init" => "\n       skillstencil init [--root DIR] --empty [--apply]",
-        "sync" => "\n       skillstencil sync [--root DIR] --print PATH",
+        "sync" => "\n       skillstencil sync [--root DIR] --print PATH\n       skillstencil sync [--root DIR] --diff PATH",
         _ => "",
     };
     println!(
@@ -78,6 +79,13 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
         println!("                Cannot combine with --apply.");
         println!("                Shell redirection can overwrite files; redirect only to a");
         println!("                separate file, never to a project source or output.");
+        println!(
+            "  --diff PATH   Show one exact planned output's status and diff, without writing."
+        );
+        println!(
+            "                Validates the full plan; cannot combine with --print or --apply."
+        );
+        println!("                Run sync for the full preview before applying changes.");
     }
     println!("  -h, --help  Show help for this command.");
 }
@@ -87,6 +95,15 @@ struct Target {
     path: String,
     old: Option<String>,
     new: String,
+}
+
+// Keep focused and full previews aligned, including their status spacing.
+fn target_label(target: &Target) -> &'static str {
+    match target.old.as_deref() {
+        None => "create ",
+        Some(old) if old == target.new.as_str() => "current",
+        Some(_) => "update ",
+    }
 }
 
 // A short local lookahead handles common inserted/deleted lines without
@@ -271,6 +288,7 @@ fn run() -> Result<u8, String> {
     let mut apply = false;
     let mut empty = false;
     let mut print_path = None;
+    let mut diff_path = None;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--apply") if !apply && can_apply => apply = true,
@@ -283,6 +301,14 @@ fn run() -> Result<u8, String> {
                     .ok_or("--print needs an exact planned output path (e.g. AGENTS.md)")?;
                 print_path = Some(value);
             }
+            Some("--diff") if command == "sync" && diff_path.is_none() => {
+                let value = args
+                    .next()
+                    .and_then(|arg| arg.into_string().ok())
+                    .filter(|path| !path.is_empty() && !path.starts_with('-'))
+                    .ok_or("--diff needs an exact planned output path (e.g. AGENTS.md)")?;
+                diff_path = Some(value);
+            }
             Some("--root") if dir.is_none() => {
                 let value = args
                     .next()
@@ -292,9 +318,12 @@ fn run() -> Result<u8, String> {
                                 arg.to_str(),
                                 Some("--root" | "--apply" | "--print" | "--help" | "-h")
                             )
-                            // --empty is only an option for init; preserve an
-                            // existing literal folder name for other commands.
-                            && !(command == "init" && arg.to_str() == Some("--empty"))
+                            // Reserve each new option only for its own command.
+                            // Other commands retain that literal root value.
+                            && !matches!(
+                                (command, arg.to_str()),
+                                ("init", Some("--empty")) | ("sync", Some("--diff"))
+                            )
                     })
                     .ok_or(
                         "--root needs a directory (e.g. --root ./project). \
@@ -311,6 +340,9 @@ fn run() -> Result<u8, String> {
     }
     if apply && print_path.is_some() {
         return Err("--print cannot combine with --apply; use sync --apply separately".into());
+    }
+    if diff_path.is_some() && (apply || print_path.is_some()) {
+        return Err("--diff cannot combine with --print or --apply; run sync for the full preview before applying".into());
     }
     let requested = dir.unwrap_or_else(|| PathBuf::from("."));
     if command == "connect" {
@@ -338,26 +370,37 @@ fn run() -> Result<u8, String> {
             .map_err(|e| e.to_string())?;
         return Ok(0);
     }
+    if let Some(path) = diff_path {
+        // The entire sync plan has already been validated, including targets
+        // not displayed here; the path is a selector, not a filesystem read.
+        let target = plan.iter().find(|target| target.path == path).ok_or(
+            "--diff path is not a planned output; run skillstencil sync to list output paths",
+        )?;
+        let mut out = io::stdout().lock();
+        let result = (|| -> io::Result<()> {
+            let label = target_label(target);
+            writeln!(out, "{label}  {}", target.path)?;
+            if label != "current" {
+                diff(&mut out, target.old.as_deref().unwrap_or(""), &target.new)?;
+            }
+            writeln!(out, "Focused preview: nothing written. Run skillstencil sync (keep any --root argument) to review the full plan before using --apply.")?;
+            out.flush()
+        })();
+        result.map_err(|e| e.to_string())?;
+        return Ok(0);
+    }
     if command == "doctor" {
         // The status remains a drift check; advisory compatibility notes are not failures.
         let _ = doctor::codex_notes(&root, &plan, &mut io::stderr().lock());
     }
     let mut changes = 0;
     for t in &plan {
-        if t.old.as_deref() == Some(t.new.as_str()) {
-            println!("current  {}", t.path);
+        let label = target_label(t);
+        println!("{label}  {}", t.path);
+        if label == "current" {
             continue;
         }
         changes += 1;
-        println!(
-            "{}  {}",
-            if t.old.is_none() {
-                "create "
-            } else {
-                "update "
-            },
-            t.path
-        );
         if command != "doctor" && !apply {
             diff(
                 &mut io::stdout().lock(),
