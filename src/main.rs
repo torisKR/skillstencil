@@ -24,6 +24,7 @@ Usage: skillstencil <connect|init|sync> [--root DIR] [--apply]
        skillstencil init [--root DIR] --empty [--apply]
        skillstencil sync [--root DIR] --print PATH
        skillstencil sync [--root DIR] --diff PATH
+       skillstencil sync [--root DIR] --changes-only
        skillstencil doctor [--root DIR]
        skillstencil validate [--root DIR]
        skillstencil validate [--root DIR] --list
@@ -76,7 +77,7 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
     let apply_usage = if can_apply { " [--apply]" } else { "" };
     let extra_usage = match command {
         "init" => "\n       skillstencil init [--root DIR] --empty [--apply]",
-        "sync" => "\n       skillstencil sync [--root DIR] --print PATH\n       skillstencil sync [--root DIR] --diff PATH",
+        "sync" => "\n       skillstencil sync [--root DIR] --print PATH\n       skillstencil sync [--root DIR] --diff PATH\n       skillstencil sync [--root DIR] --changes-only",
         "validate" => "\n       skillstencil validate [--root DIR] --list",
         _ => "",
     };
@@ -104,6 +105,9 @@ fn print_subcommand_help(command: &str, can_apply: bool) {
             "                Validates the full plan; cannot combine with --print or --apply."
         );
         println!("                Run sync for the full preview before applying changes.");
+        println!("  --changes-only  Preview every changed file and omit current file rows.");
+        println!("                  Shows the omitted count; validates the full plan.");
+        println!("                  Cannot combine with --apply, --print or --diff.");
     }
     if command == "validate" {
         println!("  --list      Show validated skill IDs after all source checks succeed.");
@@ -321,11 +325,13 @@ fn run() -> Result<u8, String> {
     let mut list_sources = false;
     let mut print_path = None;
     let mut diff_path = None;
+    let mut changes_only = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--apply") if !apply && can_apply => apply = true,
             Some("--empty") if command == "init" && !empty => empty = true,
             Some("--list") if command == "validate" && !list_sources => list_sources = true,
+            Some("--changes-only") if command == "sync" && !changes_only => changes_only = true,
             Some("--print") if command == "sync" && print_path.is_none() => {
                 let value = args
                     .next()
@@ -356,7 +362,7 @@ fn run() -> Result<u8, String> {
                             && !matches!(
                                 (command, arg.to_str()),
                                 ("init", Some("--empty"))
-                                    | ("sync", Some("--diff"))
+                                    | ("sync", Some("--diff" | "--changes-only"))
                                     | ("validate", Some("--list"))
                             )
                     })
@@ -372,6 +378,9 @@ fn run() -> Result<u8, String> {
             }
             _ => return Err("unknown, duplicate, or unsupported option (see --help)".into()),
         }
+    }
+    if changes_only && (apply || print_path.is_some() || diff_path.is_some()) {
+        return Err("--changes-only cannot combine with --apply, --print or --diff; run sync --apply separately after review".into());
     }
     if apply && print_path.is_some() {
         return Err("--print cannot combine with --apply; use sync --apply separately".into());
@@ -451,8 +460,13 @@ fn run() -> Result<u8, String> {
         let _ = doctor::codex_notes(&root, &plan, &mut io::stderr().lock());
     }
     let mut changes = 0;
+    let mut omitted = 0;
     for t in &plan {
         let label = target_label(t);
+        if changes_only && label == "current" {
+            omitted += 1;
+            continue;
+        }
         println!("{label}  {}", t.path);
         if label == "current" {
             continue;
@@ -466,6 +480,9 @@ fn run() -> Result<u8, String> {
             )
             .map_err(|e| e.to_string())?;
         }
+    }
+    if changes_only {
+        println!("Current files omitted: {omitted}.");
     }
     if apply {
         fs_guard::apply_plan(&root, &plan)?;

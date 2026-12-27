@@ -121,6 +121,8 @@ The catalog pairs each skill ID with its description, separated by **one tab**. 
 3. **Review once.** Preview `sync`, inspect what changes in both agents' files, and apply only when it looks right. Commit the editable sources and generated outputs together.
 4. **Check future PRs.** Run `doctor` against the target repo in CI. Exit `0` means current; `1` means drift; `2` means a conflict or error. `sync` is a preview, not a failing CI gate.
 
+For a large project, `skillstencil sync --changes-only` keeps the complete preview of changed files, hides already-current file rows and reports how many were omitted. Keep any `--root` argument. It still checks the entire plan and never writes; after review, use a separate `sync --apply`. See [changed-file preview](docs/sync-changes-only.md).
+
 To add a skill rather than change the sample, create a new ID/description row and the matching Markdown file. Review the resulting two `SKILL.md` files before you commit them. If you remove an ID from the catalog, the old generated copies cause a conflict until you review and remove or relocate them. SkillStencil will not delete them for you.
 
 **Fork a working profile:** the [mobile-release sources](examples/mobile-release/.skillstencil) include a [release-notes skill](examples/mobile-release/.skillstencil/skills/release-notes.md) that separates simulator observations from physical-device checks. Copy that source folder into a fresh project instead of running `init`, replace the release checks with your team's, then preview. If what you want to fork is the renderer, [src/adapters.rs](src/adapters.rs) is the small table that defines where the two targets are written.
